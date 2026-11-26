@@ -35,8 +35,14 @@ public static class Program
             if (report.Error is not null) throw new InvalidOperationException(report.Error);
             if (options.Command == CliCommand.Auto)
             {
-                var action = options.InstallerPath is not null || !report.Healthy || report.StagedUpdate.State != StagingState.None ? CliCommand.Repair : CliCommand.Prepare;
-                options = options with { Command = action };
+                options = options with { Command = RecommendAction(report, options) };
+            }
+            if (options.Command is CliCommand.Repair or CliCommand.Update)
+                Console.WriteLine($"Selected installation: {report.InstallDir}; current IDE {report.Metadata?.IdeVersion ?? "missing"}; installer {report.Installers.FirstOrDefault()?.Version.ToString() ?? "unavailable"}; action {options.Command.ToString().ToLowerInvariant()}.");
+            else if (options.Command == CliCommand.Prepare)
+            {
+                Console.WriteLine("Selected action: configure background update protection only; no IDE installation or update will run.");
+                if (report.Installers.Count == 0) Console.WriteLine("No trusted installer is available. To upgrade, use update with --installer-path pointing to an official installer.");
             }
             if (options.DryRun)
             {
@@ -74,6 +80,13 @@ public static class Program
         }
         catch (Exception ex)
         { Console.Error.WriteLine($"[FAIL] {ex.Message}"); return 1; }
+    }
+    internal static CliCommand RecommendAction(DiagnosisReport report, CliOptions options)
+    {
+        if (options.InstallerPath is not null || !report.Healthy || report.StagedUpdate.State != StagingState.None)
+            return CliCommand.Repair;
+        return Version.TryParse(report.Metadata?.IdeVersion, out var current) && report.Installers.Count > 0 &&
+            report.Installers[0].Version > InstallerValidator.Normalize(current) ? CliCommand.Update : CliCommand.Prepare;
     }
     private static bool Confirm(string prompt, CliOptions options, IUserInteraction interaction)
     {

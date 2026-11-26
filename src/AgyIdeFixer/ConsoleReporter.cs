@@ -7,7 +7,7 @@ namespace AgyIdeFixer;
 public static class ConsoleReporter
 {
     public const string AppName = "antigravity-ide-updater-fix";
-    public static string AppVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.0";
+    public static string AppVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.1";
 
     public static void WriteProgress(string message) => Console.WriteLine($"[{DateTimeOffset.Now:O}] {message}");
 
@@ -60,6 +60,7 @@ public static class ConsoleReporter
     public static void PrintHelp() => Console.WriteLine($"""
         {AppName} v{AppVersion} — Windows x64 Official Installer Recovery
         Usage: {AppName} [status|prepare|repair|update|restore|backups|cleanup-backups] [options]
+          (none)   Recommend repair, update to a newer trusted installer, or settings-only preparation
           status   Read-only diagnosis; exit 0 healthy, 2 action needed, 1 error
           prepare  Disable Windows background staged updates only; keeps official updater and notifications
           repair   Verify signature, back up, quarantine _, run official installer, verify, and configure
@@ -80,6 +81,7 @@ public static class ConsoleReporter
           --no-pause               Do not wait for Enter before exiting
           --help / --version       Show help or version
         Multiple installations require an interactive choice or --ide-dir; running/default locations have no priority.
+        Installation is pinned to the selected path; /SAVEINF, other installation locations, and registration are checked before success.
         Backups are kept in <install-dir>.agy-recovery. Successful backups can be permanently deleted after confirmation.
         cleanup-backups --yes requires --ide-dir and --backup-id. Failed/incomplete/in-use backups are protected.
         Legacy updater shims, manual _ swaps, and --gc mode have been removed. Exit 3010 means reboot required (no auto-reboot).

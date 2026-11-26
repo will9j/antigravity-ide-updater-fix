@@ -13,14 +13,15 @@ public static partial class Program
     private static int passed, failed;
     public static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--fixture-installer") return RunFixtureInstaller(args[1..]);
         binary = Path.GetFullPath(args[0]);
         testRoot = Path.GetFullPath(Path.Combine("artifacts", "tests-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")));
         Directory.CreateDirectory(testRoot);
         Test("Published EXE version and help", () =>
         {
-            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.2.0"), version.Output);
+            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.2.1"), version.Output);
             var help = Cli("--help");
-            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.2.0") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
+            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.2.1") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
             Assert(!help.Output.Any(c => c >= 0x4E00 && c <= 0x9FFF), "CLI help must be in English");
         });
         Test("Published EXE starts without shared runtime lookup", () =>
@@ -32,7 +33,7 @@ public static partial class Program
             using var process = Process.Start(info)!;
             var output = process.StandardOutput.ReadToEndAsync(); var errors = process.StandardError.ReadToEndAsync();
             Assert(process.WaitForExit(30000), "Self-contained startup timeout"); Task.WaitAll(output, errors);
-            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.2.0"), errors.Result);
+            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.2.1"), errors.Result);
         });
         Test("Reject legacy updater and gc switches", () =>
         {
@@ -325,7 +326,7 @@ public static partial class Program
         Test("Repair progress reports stages and backup total file count", () =>
         {
             var f = Fixture.Create(testRoot); f.AddInstaller(); var host = f.Host(); host.SimulateHeartbeat = true;
-            var services = new RepairServices { Validator = f.Validator, Host = host, Backups = new BackupService(f.Profile, false, progressFileStep: 3) };
+            var services = new RepairServices { Validator = f.Validator, Host = host, Backups = new BackupService(f.Profile, false, progressFileStep: 3), InstallationEnvironment = new FixtureEnvironment(f) };
             var writer = new StringWriter(); var previousOut = Console.Out;
             try
             {
@@ -390,6 +391,7 @@ public static partial class Program
             }
         });
         RunDiscoveryAndCleanupTests();
+        RunPlacementTests();
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed\nArtifacts: {testRoot}");
         File.WriteAllText(Path.Combine(testRoot, "results.json"), JsonSerializer.Serialize(new { Passed = passed, Failed = failed, Binary = binary, Sha256 = PathSafety.HashFile(binary) }));
         return failed == 0 ? 0 : 1;
@@ -421,13 +423,13 @@ public static partial class Program
     }
     private static int Execute(Fixture f, string command, FakeHost? host = null, params string[] extra) => AgyIdeFixer.Program.Run(f.Args(command, extra), f.Services(host));
     private static string Fingerprint(string root) => string.Join("\n", Directory.GetFiles(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal).Select(p => Path.GetRelativePath(root, p) + ":" + PathSafety.HashFile(p)));
-    internal static void CreateIdeTree(string root)
+    internal static void CreateIdeTree(string root, string ideVersion = "2.8.0")
     {
         Directory.CreateDirectory(Path.Combine(root, "resources", "app", "out"));
         WritePe(Path.Combine(root, IdeEnvironmentScanner.MainExeName));
         foreach (var name in new[] { "main.js", "cli.js" }) File.WriteAllText(Path.Combine(root, "resources", "app", "out", name), "fixture");
         var hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes("fixture"))).TrimEnd('=');
-        File.WriteAllText(Path.Combine(root, "resources", "app", "product.json"), JsonSerializer.Serialize(new { applicationName = "antigravity-ide", ideVersion = "2.8.0", version = "1.107.0", commit = "fixture", checksums = new Dictionary<string, string> { ["main.js"] = hash } }));
+        File.WriteAllText(Path.Combine(root, "resources", "app", "product.json"), JsonSerializer.Serialize(new { applicationName = "antigravity-ide", ideVersion, version = "1.107.0", commit = "fixture", checksums = new Dictionary<string, string> { ["main.js"] = hash } }));
         File.WriteAllText(Path.Combine(root, "resources", "app", "package.json"), "{\"version\":\"1.107.0\"}");
         Directory.CreateDirectory(Path.Combine(root, "bin")); File.WriteAllText(Path.Combine(root, "bin", "antigravity-ide.cmd"), "fixture");
         foreach (var name in new[] { "ffmpeg.dll", "icudtl.dat", "resources.pak", "v8_context_snapshot.bin" }) File.WriteAllText(Path.Combine(root, name), "fixture");
@@ -442,10 +444,10 @@ public static partial class Program
         public string Root = "", Ide = "", Settings = "", Temp = "", Profile = "", Updater = "";
         public string? Installer;
         public InstallerValidator Validator => new(_ => true, _ => new("Antigravity IDE", "Antigravity IDE Setup", "2.8.0"));
-        public static Fixture Create(string root)
+        public static Fixture Create(string root, string installName = "Antigravity IDE")
         {
             var f = new Fixture { Root = Path.Combine(root, Guid.NewGuid().ToString("N")) };
-            f.Ide = Path.Combine(f.Root, "Antigravity IDE"); f.Profile = Path.Combine(f.Root, "profile"); f.Settings = Path.Combine(f.Profile, "AppData", "Roaming", "Antigravity IDE", "User", "settings.json"); f.Temp = Path.Combine(f.Root, "Temp");
+            f.Ide = Path.Combine(f.Root, installName); f.Profile = Path.Combine(f.Root, "profile"); f.Settings = Path.Combine(f.Profile, "AppData", "Roaming", "Antigravity IDE", "User", "settings.json"); f.Temp = Path.Combine(f.Root, "Temp");
             Directory.CreateDirectory(f.Temp); Directory.CreateDirectory(Path.GetDirectoryName(f.Settings)!);
             CreateIdeTree(Path.Combine(f.Ide, "_"));
             Directory.CreateDirectory(Path.Combine(f.Ide, "tools")); f.Updater = Path.Combine(f.Ide, "tools", "inno_updater.exe"); File.WriteAllText(f.Updater, "original-official-updater");
@@ -459,7 +461,7 @@ public static partial class Program
         public string[] Args(string command, params string[] extra) => new[] { command, "--ide-dir", Ide, "--settings-path", Settings, "--temp-dir", Temp, "--yes", "--no-pause" }.Concat(extra).ToArray();
         public CliOptions Options() { CliOptions.TryParse(Args("status"), out var options, out _); return options; }
         public FakeHost Host() => new(this);
-        public RepairServices Services(FakeHost? host = null, IInstallerValidator? validator = null, Func<string, IReadOnlyList<string>>? verify = null) => new() { Validator = validator ?? Validator, Host = host ?? Host(), Backups = new BackupService(Profile, false), VerifyInstallation = verify ?? InstallationVerifier.Verify };
+        public RepairServices Services(FakeHost? host = null, IInstallerValidator? validator = null, Func<string, IReadOnlyList<string>>? verify = null, FixtureEnvironment? environment = null) => new() { Validator = validator ?? Validator, Host = host ?? Host(), Backups = new BackupService(Profile, false), VerifyInstallation = verify ?? InstallationVerifier.Verify, InstallationEnvironment = environment ?? new FixtureEnvironment(this) };
         public string BackupRoot() => Directory.GetDirectories(Ide + ".agy-recovery").Single();
     }
     private sealed class FakeHost(Fixture fixture) : IRepairHost
@@ -471,10 +473,22 @@ public static partial class Program
         public Action<int>? OnSnapshot;
         public IReadOnlyList<ProcessMatch> Processes = [];
         public bool LaunchFails, SimulateHeartbeat;
+        public bool SkipInstall;
+        public string? InstallRootOverride, SavedDirectoryOverride, LaunchedRoot;
         public IReadOnlyList<ProcessMatch> GetProcesses() { OnSnapshot?.Invoke(++SnapshotCalls); return Processes; }
         public void StopProcesses(IReadOnlyList<ProcessMatch> list, bool force) { StopCalls++; Assert(list.Count == 0, "Unexpected target in test"); }
         public InstallerExit RunInstaller(ProcessStartInfo info, TimeSpan timeout, Action<TimeSpan>? onHeartbeat = null)
-        { RunCalls++; LastStart = info; if (SimulateHeartbeat) onHeartbeat?.Invoke(TimeSpan.FromSeconds(20)); if (Exit.ExitCode == 0 && !Exit.TimedOut) CreateIdeTree(fixture.Ide); AfterInstall?.Invoke(); return Exit; }
-        public void LaunchIde(string root) { LaunchCalls++; if (LaunchFails) throw new IOException("fixture launch failure"); }
+        {
+            RunCalls++; LastStart = info; if (SimulateHeartbeat) onHeartbeat?.Invoke(TimeSpan.FromSeconds(20));
+            if (Exit.ExitCode == 0 && !Exit.TimedOut)
+            {
+                var root = InstallRootOverride ?? fixture.Ide;
+                if (!SkipInstall) { CreateIdeTree(root); WritePe(Path.Combine(root, "unins000.exe")); }
+                var settings = info.ArgumentList.Single(a => a.StartsWith("/SAVEINF=", StringComparison.OrdinalIgnoreCase))[9..];
+                File.WriteAllText(settings, "[Setup]\r\nDir=" + (SavedDirectoryOverride ?? root) + "\r\nNoIcons=1\r\n", Encoding.Unicode);
+            }
+            AfterInstall?.Invoke(); return Exit;
+        }
+        public void LaunchIde(string root) { LaunchCalls++; LaunchedRoot = root; if (LaunchFails) throw new IOException("fixture launch failure"); }
     }
 }

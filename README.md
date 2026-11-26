@@ -25,6 +25,16 @@ Installation discovery combines uninstall registration and App Paths (current us
 
 With multiple installations, choose a numbered candidate or enter another existing installation path. Running processes and default locations never override that choice. `--ide-dir` selects exactly one target and never falls back if it is invalid. `--yes` cannot choose between installations; unattended runs must specify `--ide-dir` when ambiguous. `status` and `--dry-run` never prompt and return `2` when a target must be selected. If no candidate is found, interactive repair offers manual path entry. Before making changes, the tool shows the selected target and asks for confirmation (unless `--yes` is supplied). Backup, installer `/DIR=`, verification, and launch all use this selected path.
 
+In **v1.2.1**, launching without a command recommends `update` when the selected installation is healthy but a newer trusted installer is available. Existing repair conditions still recommend `repair`; otherwise it performs settings-only preparation and explicitly says no installation will run. Versions from other installation directories never determine whether the selected copy needs an update. For example, selecting a custom 2.7.0 copy with a cached 2.8.0 installer updates that copy even when the default location already contains 2.8.0.
+
+### Selected-directory verification
+
+Before changing processes or creating a backup, the tool verifies that the selected installation still matches the diagnosis and probes write access in its existing application directories. An unavailable, read-only, overlapping, or unsafe target stops the operation without selecting another location. The official installer receives separate `/CURRENTUSER`, absolute `/DIR=`, and `/SAVEINF=` arguments; previews show the destination and versions.
+
+Success requires all of the following: the saved `[Setup] Dir` matches the selected path; the selected core files and version pass verification; current-user uninstall registration matches that path and version; installer-managed launch entries target that copy; and no new or changed IDE installation is detected at the other known/default locations. The comparison checks main executable and product metadata hashes/timestamps, including staged updates. It does not back up unselected installations. Existing unrelated installations are not uninstalled. Optional launch uses the selected executable and refuses to forward to a running different installation.
+
+The recovery folder includes `installer-settings.inf`, `placement-before.json`, and `placement-after.json`; `operation.json` records the selected path, source/target versions, arguments, and successful placement checks. Missing destination evidence or any mismatch returns failure, retains recovery data, and prevents launch and success-only cleanup. These runtime records contain real local paths and must stay local. This is verification of known/default/discovered locations, not a machine-wide filesystem write sandbox; unexpected installer side effects are reported and are not automatically rolled back.
+
 When `--installer-path` is omitted, `repair` and `update` only scan `%TEMP%\antigravity-stable-user-x64\AntigravitySetup-stable-*.exe`. Every candidate installer must pass Windows Authenticode verification, exact `Google LLC` publisher verification, `Antigravity IDE Setup` product metadata verification, and version checks. Candidates are selected by version (not modification time), downgrades are refused, and there is no flag to skip signature verification. The installer stub itself may be an x86 Inno Setup binary (which does not reflect the IDE's architecture); this tool targets Windows x64, `stable`, user-level installations.
 
 Before running the installer, the tool performs a file-by-file SHA-256 verified backup of the installation directory, `%USERPROFILE%\AppData\Roaming\Antigravity IDE`, `%USERPROFILE%\.antigravity-ide`, the explicit `settings.json` (if outside those directories), and related `HKCU` registry keys. Backups are stored outside the installation directory at `<install-dir>.agy-recovery\<timestamp>-<id>` (kept as `.agy-recovery` for backward compatibility) and are never auto-deleted. Sufficient free disk space is required for the full backup plus 2 GiB of installer working space. Execution aborts immediately if any filesystem reparse point/symlink is encountered or if backup fails.
@@ -35,7 +45,7 @@ After a successful installation, the tool verifies the x64 main executable, prod
 
 | Command | Behavior |
 | --- | --- |
-| *(no command)* | Diagnose and prompt to run `repair` or `prepare` |
+| *(no command)* | Diagnose and recommend `repair`, an available newer `update`, or settings-only `prepare` |
 | `status` | Read-only diagnosis; exit `0` = healthy & protected, `2` = repair or setup needed, `1` = diagnosis error |
 | `prepare` | Patch background-update setting only, preserving JSONC comments and other preferences |
 | `repair` | Verify signature, back up, quarantine `_`, run official installer, verify, and configure |
@@ -81,3 +91,7 @@ pwsh -File .\build.ps1
 ```
 
 The build script publishes to an isolated folder under `artifacts`, runs internal unit tests simulating installer success, failure, and timeout, and executes end-to-end CLI tests against the actual published EXE (verifying safety refusals and removal of legacy modes). `dist\antigravity-ide-updater-fix.exe` is atomically replaced only after all tests pass; any build or test failure preserves the previous release binary. Test fixtures and results are saved under `artifacts\tests-*`. Production builds include no mock signature validators or signature-bypass flags.
+
+The v1.2.1 suite also reproduces item-2 selection with custom 2.7.0/default 2.8.0, false installer success, destination drift, extra installations, bad registration/launch entries, unavailable/read-only targets, and real child-process argument quoting. A temporary drive-letter alias is limited to isolated test artifacts and removed with an exact-target check. `placement-acceptance.json` identifies this evidence as fixture testing, not a real official cross-volume installation.
+
+Real-package acceptance on another Windows computer remains a separate step: record the selected and default versions before running; select the custom copy; confirm the displayed update path/versions; then inspect the generated recovery evidence and verify that the selected copy changed to the target version while the existing default copy stayed unchanged (or remained absent). No isolated Windows VM/Sandbox is configured in the current development environment, so simulated passes must not be reported as completed real-package cross-machine acceptance.

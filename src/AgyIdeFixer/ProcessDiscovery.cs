@@ -171,9 +171,20 @@ internal sealed class WindowsRepairHost : IRepairHost
     }
     public void LaunchIde(string installDir)
     {
-        using var process = Process.Start(new ProcessStartInfo(Path.Combine(installDir, IdeEnvironmentScanner.MainExeName))
+        var expected = Path.Combine(WindowsInstallationDiscovery.NormalizeRoot(installDir), IdeEnvironmentScanner.MainExeName);
+        PathSafety.NoReparseAncestors(expected);
+        if (GetProcesses().Any(p => p.ExecutablePath is string path && Path.GetFileName(path).Equals(IdeEnvironmentScanner.MainExeName, StringComparison.OrdinalIgnoreCase) && !PathSafety.Same(path, expected)))
+            throw new IOException("Another IDE installation is running; close it before launching the selected installation.");
+        using var process = Process.Start(new ProcessStartInfo(expected)
         { WorkingDirectory = installDir, UseShellExecute = true });
         if (process is null) throw new IOException("Unable to launch Antigravity IDE.");
-        if (process.WaitForExit(2000) && process.ExitCode != 0) throw new IOException($"Antigravity IDE exited immediately with code {process.ExitCode}.");
+        if (process.WaitForExit(2000))
+        {
+            if (process.ExitCode != 0) throw new IOException($"Antigravity IDE exited immediately with code {process.ExitCode}.");
+            if (!GetProcesses().Any(p => p.ExecutablePath is string path && PathSafety.Same(path, expected)))
+                throw new IOException("Unable to verify an IDE process at the selected launch path.");
+        }
+        else if (process.MainModule?.FileName is not string actual || !PathSafety.Same(actual, expected))
+            throw new IOException("The launched IDE process does not match the selected installation path.");
     }
 }

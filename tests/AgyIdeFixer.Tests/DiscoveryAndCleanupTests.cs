@@ -206,9 +206,10 @@ public static partial class Program
 
     private static WindowsInstallationDiscovery FixtureDiscovery(string custom, string other) => new(() =>
         [new(custom, "Fixture custom shortcut"), new(other, "Fixture default/running", true)]);
-    private static RepairServices SelectionServices(Fixture f, IInstallationDiscovery discovery, IUserInteraction interaction, FakeHost host) => new()
+    private static RepairServices SelectionServices(Fixture f, IInstallationDiscovery discovery, IUserInteraction interaction, FakeHost host, FixtureEnvironment? environment = null) => new()
     {
-        Validator = f.Validator, Host = host, Backups = new BackupService(f.Profile, false), Discovery = discovery, Interaction = interaction
+        Validator = f.Validator, Host = host, Backups = new BackupService(f.Profile, false), Discovery = discovery, Interaction = interaction,
+        InstallationEnvironment = environment ?? new FixtureEnvironment(f)
     };
     private static int Manage(Fixture f, string command, params string[] flags) => AgyIdeFixer.Program.Run(
         new[] { command, "--ide-dir", f.Ide, "--no-pause" }.Concat(flags).ToArray(), f.Services());

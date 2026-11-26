@@ -7,7 +7,7 @@ internal static class DirectInstallerRunner
 {
     internal static int Repair(DiagnosisReport report, CliOptions options, RepairServices services)
     {
-        var root = report.InstallDir!;
+        var root = WindowsInstallationDiscovery.NormalizeRoot(report.InstallDir!);
         if (report.Installers.Count == 0) throw new InvalidOperationException("No trusted official Antigravity IDE installer found; preserving _ and existing installation. Download the official installer from https://antigravity.google/download and pass it via --installer-path.");
         var installer = report.Installers[0];
         if (options.Command == CliCommand.Update && report.Healthy && !report.LegacyUpdater && report.StagedUpdate.State == StagingState.None &&
@@ -22,8 +22,9 @@ internal static class DirectInstallerRunner
         }
         if (options.DryRun)
         {
+            Console.WriteLine($"[Dry-Run] Selected destination: {root}; IDE {report.Metadata?.IdeVersion ?? "missing"} -> {installer.Version}.");
             Console.WriteLine($"[Dry-Run] Would back up installation, user data, extensions, and registry, quarantine _, and run {installer.PackagePath} directly while preserving the official updater.");
-            Console.WriteLine("[Dry-Run] /VERYSILENT /NORESTART /RESTARTEXITCODE=3010 /NOCLOSEAPPLICATIONS /NORESTARTAPPLICATIONS /MERGETASKS=!runcode; after success: verify installation, apply setting, and launch if --launch is set.");
+            Console.WriteLine($"[Dry-Run] /CURRENTUSER /DIR=\"{root}\" /SAVEINF=<recovery-dir>/installer-settings.inf /NORESTART; verify effective destination, other installations, registration, and core files before success.");
             return 0;
         }
         PathSafety.NoReparseAncestors(root);
@@ -34,6 +35,13 @@ internal static class DirectInstallerRunner
         if (checkedInstaller.Sha256 != installer.Sha256) throw new IOException("Installer file changed after diagnosis.");
         var preflight = SettingsPatcher.EnsureBackgroundUpdatesDisabled(report.SettingsPath, true);
         if (!preflight.Success) throw new IOException(preflight.Message);
+        var placement = new InstallationPlacement(root, services.InstallationEnvironment);
+        if (IdeEnvironmentScanner.ReadMetadata(root) != report.Metadata ||
+            IdeEnvironmentScanner.InspectStagedUpdate(root).Metadata != report.StagedUpdate.Metadata)
+            throw new IOException("Selected installation changed after diagnosis; refusing to continue or select another directory.");
+        placement.RequireWritableTarget();
+        ConsoleReporter.WriteProgress("Recording other installation locations before making changes...");
+        var before = placement.Capture();
         ConsoleReporter.WriteProgress("Checking running target IDE and setup processes...");
         var processes = services.Host.GetProcesses();
         var targets = ProcessDiscovery.MatchIde(processes, root).Concat(ProcessDiscovery.MatchSetups(processes, root, [installer.PackagePath])).DistinctBy(x => x.Pid).ToArray();
@@ -48,6 +56,7 @@ internal static class DirectInstallerRunner
         var backup = services.Backups.Create(root, report.SettingsPath, installer);
         try
         {
+            File.WriteAllText(Path.Combine(backup.Root, "placement-before.json"), JsonSerializer.Serialize(before, new JsonSerializerOptions { WriteIndented = true }));
             backup.Log($"Copying and re-verifying official installer ({ConsoleReporter.FormatBytes(new FileInfo(installer.PackagePath).Length)}) into backup...");
             var copiedInstaller = Path.Combine(backup.Root, "installer", Path.GetFileName(installer.PackagePath));
             if (BackupService.CopyVerified(installer.PackagePath, copiedInstaller) != installer.Sha256) throw new IOException("Copied installer SHA-256 mismatch.");
@@ -63,14 +72,25 @@ internal static class DirectInstallerRunner
                 Directory.Move(stage, Path.Combine(backup.Root, "quarantined-staging"));
                 backup.Log("Original _ moved to quarantined-staging; a full copy is also retained under installation/_.");
             }
-            var start = CreateStartInfo(copiedInstaller, root, Path.Combine(backup.Root, "installer.log"));
-            backup.Log("Starting direct official installation (without /update=, auto-reboot disabled).");
-            File.WriteAllText(Path.Combine(backup.Root, "operation.json"), JsonSerializer.Serialize(new { State = "installer-running", Target = root, Installer = verifiedCopy }));
+            var installerSettings = Path.Combine(backup.Root, "installer-settings.inf");
+            // Windows INI APIs preserve Unicode when the destination already has a UTF-16 BOM.
+            using (var settingsFile = new FileStream(installerSettings, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                settingsFile.Write(System.Text.Encoding.Unicode.GetPreamble());
+            var start = CreateStartInfo(copiedInstaller, root, Path.Combine(backup.Root, "installer.log"), installerSettings);
+            backup.Log($"Starting direct official installation for {root}: {report.Metadata?.IdeVersion ?? "missing"} -> {installer.Version} (without /update=, auto-reboot disabled).");
+            File.WriteAllText(Path.Combine(backup.Root, "operation.json"), JsonSerializer.Serialize(new
+            {
+                State = "installer-running", Target = root, BeforeVersion = report.Metadata?.IdeVersion, Installer = verifiedCopy,
+                Arguments = start.ArgumentList.ToArray(), SettingsFile = "installer-settings.inf"
+            }, new JsonSerializerOptions { WriteIndented = true }));
             var exit = services.Host.RunInstaller(start, services.InstallerTimeout,
                 elapsed => backup.Log($"Official installer still running... (elapsed {(int)elapsed.TotalMinutes:D2}:{elapsed.Seconds:D2})"));
             if (exit.TimedOut) throw new IOException("Official installer exceeded the 10-minute timeout and was terminated; all backups are preserved and no rollback is claimed.");
             if (exit.ExitCode == 3010) { backup.Log("Official installer requested a reboot (exit code 3010); IDE was not launched and repair is not marked complete. Reboot and re-run status."); return 3010; }
             if (exit.ExitCode != 0) throw new IOException($"Official installer failed with exit code {exit.ExitCode}; inspect installer.log.");
+            backup.Log("Verifying saved installer destination, other installations, current-user registration, and launch entries...");
+            var verification = placement.Verify(before, installerSettings, installer.Version, Path.Combine(backup.Root, "placement-after.json"));
+            backup.Log($"Placement verified: {verification.EffectiveRoot}; no additional or changed unselected installation detected.");
             backup.Log("Official installer finished with exit code 0; verifying installed files and product.json checksums...");
             var issues = services.VerifyInstallation(root);
             if (issues.Count != 0) throw new IOException("Post-install verification failed: " + string.Join("; ", issues));
@@ -81,7 +101,12 @@ internal static class DirectInstallerRunner
             ConsoleReporter.WriteStepResult(settings);
             if (!settings.Success) throw new IOException("Installation completed, but updating settings failed: " + settings.Message);
             if (options.LaunchAfter) services.Host.LaunchIde(root);
-            File.WriteAllText(Path.Combine(backup.Root, "operation.json"), JsonSerializer.Serialize(new { State = "verified", Target = root, Version = actualVersion.ToString(), Backup = backup.Root }));
+            File.WriteAllText(Path.Combine(backup.Root, "operation.json"), JsonSerializer.Serialize(new
+            {
+                State = "verified", Target = root, Version = actualVersion.ToString(), Backup = backup.Root,
+                BeforeVersion = report.Metadata?.IdeVersion, Placement = verification,
+                LaunchedFrom = options.LaunchAfter ? Path.Combine(root, IdeEnvironmentScanner.MainExeName) : null
+            }, new JsonSerializerOptions { WriteIndented = true }));
             backup.Log("Official installation, core verification, and requested configuration/launch steps completed. Backups are retained.");
             return 0;
         }
@@ -92,10 +117,12 @@ internal static class DirectInstallerRunner
             throw;
         }
     }
-    internal static ProcessStartInfo CreateStartInfo(string installer, string root, string log)
+    internal static ProcessStartInfo CreateStartInfo(string installer, string root, string log, string? settingsFile = null)
     {
         var info = new ProcessStartInfo(installer) { WorkingDirectory = Path.GetDirectoryName(installer), UseShellExecute = false, CreateNoWindow = true };
-        foreach (var arg in new[] { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART", "/RESTARTEXITCODE=3010", "/NOCLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS", "/MERGETASKS=!runcode", "/DIR=" + root, "/LOG=" + log }) info.ArgumentList.Add(arg);
+        root = WindowsInstallationDiscovery.NormalizeRoot(root);
+        foreach (var arg in new[] { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/CURRENTUSER", "/NORESTART", "/RESTARTEXITCODE=3010", "/NOCLOSEAPPLICATIONS", "/NORESTARTAPPLICATIONS", "/MERGETASKS=!runcode", "/DIR=" + root, "/LOG=" + log,
+            "/SAVEINF=" + (settingsFile ?? Path.Combine(Path.GetDirectoryName(log)!, "installer-settings.inf")) }) info.ArgumentList.Add(arg);
         return info;
     }
 }

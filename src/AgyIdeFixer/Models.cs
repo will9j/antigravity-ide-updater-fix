@@ -32,6 +32,7 @@ internal sealed class RepairServices
     internal BackupService Backups { get; init; } = new();
     internal IInstallationDiscovery Discovery { get; init; } = new WindowsInstallationDiscovery();
     internal IUserInteraction Interaction { get; init; } = new ConsoleUserInteraction();
+    internal IInstallationEnvironment InstallationEnvironment { get; init; } = new WindowsInstallationEnvironment();
     internal Func<string, IReadOnlyList<string>> VerifyInstallation { get; init; } = InstallationVerifier.Verify;
     internal TimeSpan InstallerTimeout { get; init; } = TimeSpan.FromMinutes(10);
 }
