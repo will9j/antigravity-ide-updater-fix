@@ -143,10 +143,28 @@ internal sealed class WindowsRepairHost : IRepairHost
         }
         catch { process.Dispose(); throw; }
     }
-    public InstallerExit RunInstaller(ProcessStartInfo startInfo, TimeSpan timeout)
+    public InstallerExit RunInstaller(ProcessStartInfo startInfo, TimeSpan timeout, Action<TimeSpan>? onHeartbeat = null)
+    {
+        return RunInstallerCore(startInfo, timeout, TimeSpan.FromSeconds(10), onHeartbeat);
+    }
+    internal InstallerExit RunInstallerCore(ProcessStartInfo startInfo, TimeSpan timeout, TimeSpan heartbeatInterval, Action<TimeSpan>? onHeartbeat)
     {
         using var process = Process.Start(startInfo) ?? throw new IOException("Unable to launch the official installer.");
-        if (process.WaitForExit((int)timeout.TotalMilliseconds)) return new(process.ExitCode);
+        var stopwatch = Stopwatch.StartNew();
+        var nextHeartbeat = heartbeatInterval;
+        while (true)
+        {
+            var remaining = timeout - stopwatch.Elapsed;
+            if (remaining <= TimeSpan.Zero) break;
+            var slice = onHeartbeat is null ? remaining : TimeSpan.FromMilliseconds(Math.Min(remaining.TotalMilliseconds, Math.Max(25, (nextHeartbeat - stopwatch.Elapsed).TotalMilliseconds)));
+            var waitMs = (int)Math.Min(int.MaxValue, Math.Ceiling(slice.TotalMilliseconds));
+            if (process.WaitForExit(waitMs)) return new(process.ExitCode);
+            if (onHeartbeat is not null && stopwatch.Elapsed >= nextHeartbeat && stopwatch.Elapsed < timeout)
+            {
+                onHeartbeat(stopwatch.Elapsed);
+                while (nextHeartbeat <= stopwatch.Elapsed) nextHeartbeat += heartbeatInterval;
+            }
+        }
         var owned = new ProcessMatch(process.Id, 0, startInfo.FileName, process.StartTime.ToUniversalTime());
         StopProcesses(ProcessDiscovery.Descendants(GetProcesses(), [owned]), true);
         return new(1, true);

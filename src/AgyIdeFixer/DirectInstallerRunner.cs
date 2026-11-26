@@ -29,19 +29,26 @@ internal static class DirectInstallerRunner
         PathSafety.NoReparseAncestors(root);
         PathSafety.NoReparseAncestors(report.SettingsPath);
         // Recheck source before taking any destructive action or stopping processes.
+        ConsoleReporter.WriteProgress($"Re-verifying official installer signature and SHA-256 ({ConsoleReporter.FormatBytes(new FileInfo(installer.PackagePath).Length)})...");
         var checkedInstaller = services.Validator.Validate(installer.PackagePath, installer.Version);
         if (checkedInstaller.Sha256 != installer.Sha256) throw new IOException("Installer file changed after diagnosis.");
         var preflight = SettingsPatcher.EnsureBackgroundUpdatesDisabled(report.SettingsPath, true);
         if (!preflight.Success) throw new IOException(preflight.Message);
+        ConsoleReporter.WriteProgress("Checking running target IDE and setup processes...");
         var processes = services.Host.GetProcesses();
         var targets = ProcessDiscovery.MatchIde(processes, root).Concat(ProcessDiscovery.MatchSetups(processes, root, [installer.PackagePath])).DistinctBy(x => x.Pid).ToArray();
+        if (targets.Length > 0)
+            ConsoleReporter.WriteProgress($"Stopping {targets.Length} target process(es) ({string.Join(", ", targets.Select(x => $"PID {x.Pid}"))})...");
         services.Host.StopProcesses(targets, options.KillIde);
         var stillRunning = services.Host.GetProcesses();
         if (ProcessDiscovery.MatchIde(stillRunning, root).Count != 0 || ProcessDiscovery.MatchSetups(stillRunning, root, [installer.PackagePath]).Count != 0)
             throw new IOException("Target IDE or setup processes are still running; aborting repair.");
+        if (targets.Length > 0)
+            ConsoleReporter.WriteProgress("All target processes have exited.");
         var backup = services.Backups.Create(root, report.SettingsPath, installer);
         try
         {
+            backup.Log($"Copying and re-verifying official installer ({ConsoleReporter.FormatBytes(new FileInfo(installer.PackagePath).Length)}) into backup...");
             var copiedInstaller = Path.Combine(backup.Root, "installer", Path.GetFileName(installer.PackagePath));
             if (BackupService.CopyVerified(installer.PackagePath, copiedInstaller) != installer.Sha256) throw new IOException("Copied installer SHA-256 mismatch.");
             var verifiedCopy = services.Validator.Validate(copiedInstaller, installer.Version);
@@ -59,10 +66,12 @@ internal static class DirectInstallerRunner
             var start = CreateStartInfo(copiedInstaller, root, Path.Combine(backup.Root, "installer.log"));
             backup.Log("Starting direct official installation (without /update=, auto-reboot disabled).");
             File.WriteAllText(Path.Combine(backup.Root, "operation.json"), JsonSerializer.Serialize(new { State = "installer-running", Target = root, Installer = verifiedCopy }));
-            var exit = services.Host.RunInstaller(start, services.InstallerTimeout);
+            var exit = services.Host.RunInstaller(start, services.InstallerTimeout,
+                elapsed => backup.Log($"Official installer still running... (elapsed {(int)elapsed.TotalMinutes:D2}:{elapsed.Seconds:D2})"));
             if (exit.TimedOut) throw new IOException("Official installer exceeded the 10-minute timeout and was terminated; all backups are preserved and no rollback is claimed.");
             if (exit.ExitCode == 3010) { backup.Log("Official installer requested a reboot (exit code 3010); IDE was not launched and repair is not marked complete. Reboot and re-run status."); return 3010; }
             if (exit.ExitCode != 0) throw new IOException($"Official installer failed with exit code {exit.ExitCode}; inspect installer.log.");
+            backup.Log("Official installer finished with exit code 0; verifying installed files and product.json checksums...");
             var issues = services.VerifyInstallation(root);
             if (issues.Count != 0) throw new IOException("Post-install verification failed: " + string.Join("; ", issues));
             if (!Version.TryParse(IdeEnvironmentScanner.ReadMetadata(root)?.IdeVersion, out var actualVersion) || InstallerValidator.Normalize(actualVersion) != installer.Version)

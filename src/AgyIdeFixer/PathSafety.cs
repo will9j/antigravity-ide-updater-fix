@@ -12,6 +12,11 @@ internal static class PathSafety
         using var stream = File.OpenRead(path);
         return Convert.ToHexString(SHA256.HashData(stream));
     }
+    internal static void NoReparseLeaf(string path)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException($"Refusing operation through reparse point / symlink: {path}");
+    }
     internal static void NoReparseAncestors(string path)
     {
         var current = Path.GetFullPath(path);

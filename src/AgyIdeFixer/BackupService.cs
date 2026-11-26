@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
@@ -19,14 +20,19 @@ internal sealed class RecoveryBackup
     }
 }
 
-internal sealed class BackupService(string? profileRoot = null, bool exportRegistry = true)
+internal sealed record ScannedFile(string FullPath, string RelativePath, long Length);
+internal sealed record ScannedLocation(string Source, string Name, IReadOnlyList<string> RelativeDirectories, IReadOnlyList<ScannedFile> Files, long TotalBytes);
+
+internal sealed class BackupService(string? profileRoot = null, bool exportRegistry = true, int progressFileStep = 2000, TimeSpan? progressInterval = null)
 {
     internal RecoveryBackup Create(string installDir, string settingsPath, ValidatedInstaller installer)
     {
+        var interval = progressInterval ?? TimeSpan.FromSeconds(4);
+        var fileStep = Math.Max(1, progressFileStep);
         var normalizedInstallDir = Path.GetFullPath(installDir).TrimEnd('\\', '/');
         var parent = normalizedInstallDir + ".agy-recovery";
         PathSafety.NoReparseAncestors(parent);
-        var root = Path.Combine(parent, DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
+        var root = Path.Combine(parent, DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N"));
         var profile = profileRoot ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var locations = new List<(string Source, string Name)>
         {
@@ -34,68 +40,165 @@ internal sealed class BackupService(string? profileRoot = null, bool exportRegis
             (Path.Combine(profile, "AppData", "Roaming", "Antigravity IDE"), "user-data"),
             (Path.Combine(profile, ".antigravity-ide"), "extensions-and-profile")
         };
-        long bytes = installer is null ? 0 : new FileInfo(installer.PackagePath).Length;
+
+        ConsoleReporter.WriteProgress("Scanning backup sources and calculating required disk space...");
+        var scannedLocations = new List<ScannedLocation>();
+        long backupBytes = 0;
+        var totalFiles = 0;
         foreach (var location in locations.Where(x => Directory.Exists(x.Source)))
         {
             if (PathSafety.Within(root, location.Source)) throw new IOException("Backup destination cannot be inside a source directory.");
-            foreach (var file in EnumerateFiles(location.Source)) bytes = checked(bytes + new FileInfo(file).Length);
+            PathSafety.NoReparseAncestors(location.Source);
+            ConsoleReporter.WriteProgress($"Scanning [{location.Name}]: {location.Source}");
+            var scanned = ScanLocation(location.Source, location.Name, interval);
+            scannedLocations.Add(scanned);
+            backupBytes = checked(backupBytes + scanned.TotalBytes);
+            totalFiles = checked(totalFiles + scanned.Files.Count);
+            ConsoleReporter.WriteProgress(string.Create(CultureInfo.InvariantCulture,
+                $"Scanned [{location.Name}]: {scanned.Files.Count:N0} files ({ConsoleReporter.FormatBytes(scanned.TotalBytes)})"));
         }
-        if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace < bytes + 2L * 1024 * 1024 * 1024)
+
+        var includeExplicitSettings = File.Exists(settingsPath) && !locations.Any(x => PathSafety.Within(settingsPath, x.Source));
+        if (includeExplicitSettings)
+        {
+            PathSafety.NoReparseAncestors(settingsPath);
+            var settingsLen = new FileInfo(settingsPath).Length;
+            backupBytes = checked(backupBytes + settingsLen);
+            totalFiles = checked(totalFiles + 1);
+        }
+
+        var installerBytes = installer is null ? 0 : new FileInfo(installer.PackagePath).Length;
+        var requiredBytes = checked(installerBytes + backupBytes + 2L * 1024 * 1024 * 1024);
+        var availableBytes = new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace;
+        ConsoleReporter.WriteProgress(string.Create(CultureInfo.InvariantCulture,
+            $"Backup plan ready: {totalFiles:N0} files ({ConsoleReporter.FormatBytes(backupBytes)}) across {scannedLocations.Count} directory source(s); available disk space {ConsoleReporter.FormatBytes(availableBytes)}, required {ConsoleReporter.FormatBytes(requiredBytes)} (including installer + 2.00 GiB workspace)."));
+        if (availableBytes < requiredBytes)
             throw new IOException("Insufficient disk space: full backup size plus 2 GiB installer working space is required.");
+
         Directory.CreateDirectory(root);
         var backup = new RecoveryBackup(root);
-        backup.Log("Starting full backup; backups and staging data are never auto-deleted.");
+        backup.Log(string.Create(CultureInfo.InvariantCulture,
+            $"Starting full backup of {totalFiles:N0} files ({ConsoleReporter.FormatBytes(backupBytes)}) to {root}; backups and staging data are never auto-deleted."));
         var manifest = new List<object>();
         var count = 0;
+        long completedBytes = 0;
+        var progressTimer = Stopwatch.StartNew();
         try
         {
-            foreach (var location in locations.Where(x => Directory.Exists(x.Source)))
+            foreach (var scanned in scannedLocations)
             {
-                CopyDirectories(location.Source, Path.Combine(root, location.Name));
-                foreach (var source in EnumerateFiles(location.Source))
+                backup.Log(string.Create(CultureInfo.InvariantCulture,
+                    $"Backing up [{scanned.Name}] ({scanned.Files.Count:N0} files, {ConsoleReporter.FormatBytes(scanned.TotalBytes)})..."));
+                var locationDestRoot = Path.Combine(root, scanned.Name);
+                Directory.CreateDirectory(locationDestRoot);
+                foreach (var relDir in scanned.RelativeDirectories)
                 {
-                    var relative = Path.GetRelativePath(location.Source, source);
-                    var destination = Path.GetFullPath(Path.Combine(root, location.Name, relative));
+                    PathSafety.NoReparseLeaf(Path.Combine(scanned.Source, relDir));
+                    var destDir = Path.GetFullPath(Path.Combine(locationDestRoot, relDir));
+                    if (!PathSafety.Within(destDir, root)) throw new IOException("Backup path escapes destination root.");
+                    Directory.CreateDirectory(destDir);
+                }
+                foreach (var file in scanned.Files)
+                {
+                    var destination = Path.GetFullPath(Path.Combine(locationDestRoot, file.RelativePath));
                     if (!PathSafety.Within(destination, root)) throw new IOException("Backup path escapes destination root.");
-                    var hash = CopyVerified(source, destination);
-                    manifest.Add(new { Source = source, Backup = Path.GetRelativePath(root, destination), Sha256 = hash });
-                    if (++count % 2000 == 0) backup.Log($"Verified and backed up {count} files.");
+                    var (hash, copiedLen) = CopyVerifiedPrechecked(file.FullPath, destination);
+                    manifest.Add(new { Source = file.FullPath, Backup = Path.GetRelativePath(root, destination), Sha256 = hash });
+                    count++;
+                    completedBytes = checked(completedBytes + copiedLen);
+                    if (count % fileStep == 0 || progressTimer.Elapsed >= interval)
+                    {
+                        var pct = totalFiles == 0 ? 100.0 : count * 100.0 / totalFiles;
+                        backup.Log(string.Create(CultureInfo.InvariantCulture,
+                            $"Verified and backed up {count:N0} / {totalFiles:N0} files ({pct:F1}%, {ConsoleReporter.FormatBytes(completedBytes)} / {ConsoleReporter.FormatBytes(backupBytes)}) [{scanned.Name}]"));
+                        progressTimer.Restart();
+                    }
                 }
             }
-            if (File.Exists(settingsPath) && !locations.Any(x => PathSafety.Within(settingsPath, x.Source)))
+            if (includeExplicitSettings)
             {
-                var hash = CopyVerified(settingsPath, Path.Combine(root, "explicit-settings.json"));
+                var explicitDest = Path.Combine(root, "explicit-settings.json");
+                var hash = CopyVerified(settingsPath, explicitDest);
+                var copiedLen = new FileInfo(explicitDest).Length;
                 manifest.Add(new { Source = settingsPath, Backup = "explicit-settings.json", Sha256 = hash });
+                count++;
+                completedBytes = checked(completedBytes + copiedLen);
             }
-            if (OperatingSystem.IsWindows() && exportRegistry) ExportRegistry(root);
+            if (OperatingSystem.IsWindows() && exportRegistry)
+            {
+                backup.Log("Exporting related HKCU registry keys...");
+                var exportedCount = ExportRegistry(root);
+                backup.Log(string.Create(CultureInfo.InvariantCulture, $"Exported {exportedCount:N0} registry key(s)."));
+            }
             File.WriteAllText(Path.Combine(root, "manifest.json"), JsonSerializer.Serialize(new
             {
                 InstallDir = normalizedInstallDir, SettingsPath = settingsPath, Installer = installer, Files = manifest,
                 Created = DateTimeOffset.Now, State = "backup-complete"
             }, new JsonSerializerOptions { WriteIndented = true }));
-            backup.Log($"Full backup complete: {count} files; location: {root}");
+            backup.Log(string.Create(CultureInfo.InvariantCulture,
+                $"Full backup complete: {count:N0} / {totalFiles:N0} files ({ConsoleReporter.FormatBytes(completedBytes)}); location: {root}"));
             return backup;
         }
         catch (Exception ex) { backup.Log("Backup incomplete; installation was not started: " + ex.Message); throw; }
     }
-    private static IEnumerable<string> EnumerateFiles(string directory)
+
+    private static ScannedLocation ScanLocation(string rootDir, string name, TimeSpan progressInterval)
     {
-        PathSafety.NoReparseAncestors(directory);
-        foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
+        var relativeDirs = new List<string>();
+        var files = new List<ScannedFile>();
+        long totalBytes = 0;
+        var timer = Stopwatch.StartNew();
+        var stack = new Stack<DirectoryInfo>();
+        var rootInfo = new DirectoryInfo(rootDir);
+        if ((rootInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new IOException($"Refusing operation through reparse point / symlink: {rootInfo.FullName}");
+        stack.Push(rootInfo);
+        while (stack.Count > 0)
         {
-            PathSafety.NoReparseAncestors(entry);
-            if (Directory.Exists(entry)) foreach (var file in EnumerateFiles(entry)) yield return file;
-            else yield return entry;
+            var current = stack.Pop();
+            var subDirs = new List<DirectoryInfo>();
+            foreach (var entry in current.EnumerateFileSystemInfos())
+            {
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException($"Refusing operation through reparse point / symlink: {entry.FullName}");
+                if (entry is DirectoryInfo dir)
+                {
+                    relativeDirs.Add(Path.GetRelativePath(rootDir, dir.FullName));
+                    subDirs.Add(dir);
+                }
+                else if (entry is FileInfo file)
+                {
+                    var len = file.Length;
+                    totalBytes = checked(totalBytes + len);
+                    files.Add(new ScannedFile(file.FullName, Path.GetRelativePath(rootDir, file.FullName), len));
+                    if (timer.Elapsed >= progressInterval)
+                    {
+                        ConsoleReporter.WriteProgress(string.Create(CultureInfo.InvariantCulture,
+                            $"Scanning [{name}]... {files.Count:N0} files ({ConsoleReporter.FormatBytes(totalBytes)}) found so far"));
+                        timer.Restart();
+                    }
+                }
+            }
+            for (var i = subDirs.Count - 1; i >= 0; i--) stack.Push(subDirs[i]);
         }
+        return new ScannedLocation(rootDir, name, relativeDirs, files, totalBytes);
     }
-    private static void CopyDirectories(string source, string destination)
+
+    private static (string Hash, long Length) CopyVerifiedPrechecked(string source, string destination)
     {
-        PathSafety.NoReparseAncestors(source);
-        PathSafety.NoReparseAncestors(destination);
-        Directory.CreateDirectory(destination);
-        foreach (var directory in Directory.EnumerateDirectories(source))
-            CopyDirectories(directory, Path.Combine(destination, Path.GetFileName(directory)));
+        PathSafety.NoReparseLeaf(source);
+        if (File.Exists(destination) || Directory.Exists(destination)) PathSafety.NoReparseLeaf(destination);
+        using var held = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(held));
+        var length = held.Length;
+        held.Position = 0;
+        using (var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        { held.CopyTo(output); output.Flush(true); }
+        if (hash != PathSafety.HashFile(destination)) throw new IOException($"Backup verification failed: {source}");
+        File.SetLastWriteTimeUtc(destination, File.GetLastWriteTimeUtc(source));
+        return (hash, length);
     }
+
     internal static string CopyVerified(string source, string destination)
     {
         PathSafety.NoReparseAncestors(source);
@@ -110,8 +213,9 @@ internal sealed class BackupService(string? profileRoot = null, bool exportRegis
         File.SetLastWriteTimeUtc(destination, File.GetLastWriteTimeUtc(source));
         return hash;
     }
+
     [SupportedOSPlatform("windows")]
-    private static void ExportRegistry(string root)
+    private static int ExportRegistry(string root)
     {
         var keys = new List<string> { @"HKCU\Environment" };
         foreach (var id in IdeEnvironmentScanner.UninstallIds)
@@ -137,5 +241,6 @@ internal sealed class BackupService(string? profileRoot = null, bool exportRegis
             exported.Add(new { File = fileName, Key = key });
         }
         File.WriteAllText(Path.Combine(root, "registry-index.json"), JsonSerializer.Serialize(exported, new JsonSerializerOptions { WriteIndented = true }));
+        return exported.Count;
     }
 }

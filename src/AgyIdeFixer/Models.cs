@@ -20,7 +20,7 @@ internal interface IRepairHost
 {
     IReadOnlyList<ProcessMatch> GetProcesses();
     void StopProcesses(IReadOnlyList<ProcessMatch> processes, bool force);
-    InstallerExit RunInstaller(ProcessStartInfo startInfo, TimeSpan timeout);
+    InstallerExit RunInstaller(ProcessStartInfo startInfo, TimeSpan timeout, Action<TimeSpan>? onHeartbeat = null);
     void LaunchIde(string installDir);
 }
 internal sealed class RepairServices

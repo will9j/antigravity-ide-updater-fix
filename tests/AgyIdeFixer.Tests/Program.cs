@@ -18,9 +18,9 @@ public static class Program
         Directory.CreateDirectory(testRoot);
         Test("Published EXE version and help", () =>
         {
-            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.1.1"), version.Output);
+            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.1.2"), version.Output);
             var help = Cli("--help");
-            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.1.1") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
+            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.1.2") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
             Assert(!help.Output.Any(c => c >= 0x4E00 && c <= 0x9FFF), "CLI help must be in English");
         });
         Test("Published EXE starts without shared runtime lookup", () =>
@@ -32,7 +32,7 @@ public static class Program
             using var process = Process.Start(info)!;
             var output = process.StandardOutput.ReadToEndAsync(); var errors = process.StandardError.ReadToEndAsync();
             Assert(process.WaitForExit(30000), "Self-contained startup timeout"); Task.WaitAll(output, errors);
-            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.1.1"), errors.Result);
+            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.1.2"), errors.Result);
         });
         Test("Reject legacy updater and gc switches", () =>
         {
@@ -322,6 +322,73 @@ public static class Program
             ];
             Assert(ProcessDiscovery.MatchIde(processes, f.Ide).Select(x => x.Pid).Order().SequenceEqual(new[] { 30, 31 }), "Orphan matching wrong");
         });
+        Test("Repair progress reports stages and backup total file count", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller(); var host = f.Host(); host.SimulateHeartbeat = true;
+            var services = new RepairServices { Validator = f.Validator, Host = host, Backups = new BackupService(f.Profile, false, progressFileStep: 3) };
+            var writer = new StringWriter(); var previousOut = Console.Out;
+            try
+            {
+                Console.SetOut(writer);
+                Assert(AgyIdeFixer.Program.Run(f.Args("repair"), services) == 0, "Repair failed");
+            }
+            finally { Console.SetOut(previousOut); }
+            var consoleText = writer.ToString();
+            var logText = File.ReadAllText(Path.Combine(f.BackupRoot(), "recovery.log"));
+            Assert(consoleText.Contains("Re-verifying official installer signature and SHA-256"), "Missing installer re-verify progress");
+            Assert(consoleText.Contains("Checking running target IDE and setup processes..."), "Missing process check progress");
+            Assert(consoleText.Contains("Scanning backup sources and calculating required disk space..."), "Missing pre-scan progress");
+            Assert(consoleText.Contains("Backup plan ready: 15 files"), $"Unexpected plan count: {consoleText}");
+            Assert(logText.Contains("Starting full backup of 15 files"), "Missing total count in backup start");
+            Assert(logText.Contains("Verified and backed up 3 / 15 files (20.0%,"), $"Missing total count/percentage in backup progress:\n{logText}");
+            Assert(logText.Contains("Official installer still running... (elapsed 00:20)"), "Missing installer heartbeat");
+            Assert(logText.Contains("Official installer finished with exit code 0; verifying installed files"), "Missing post-install verification progress");
+            Assert(logText.Contains("Full backup complete: 15 / 15 files"), "Missing total count in backup completion");
+        });
+        Test("Nested directory junction inside backup source is refused", () =>
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            var f = Fixture.Create(testRoot); f.AddInstaller(); var host = f.Host();
+            var external = Path.Combine(f.Root, "outside"); Directory.CreateDirectory(external); File.WriteAllText(Path.Combine(external, "secret.txt"), "outside");
+            var junction = Path.Combine(f.Profile, ".antigravity-ide", "junction");
+            var mklink = RunProcess(Path.Combine(Environment.SystemDirectory, "cmd.exe"), ["/c", "mklink", "/J", junction, external]);
+            Assert(mklink.Exit == 0, "Failed to create test junction: " + mklink.Output);
+            Assert(Execute(f, "repair", host) == 1 && host.RunCalls == 0 && !Directory.Exists(f.Ide + ".agy-recovery"), "Nested junction was not refused before backup");
+        });
+        Test("Real installer process emits periodic heartbeat", () =>
+        {
+            var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "ping.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            info.ArgumentList.Add("127.0.0.1"); info.ArgumentList.Add("-n"); info.ArgumentList.Add("3");
+            var heartbeats = 0;
+            var exit = new WindowsRepairHost().RunInstallerCore(info, TimeSpan.FromSeconds(20), TimeSpan.FromMilliseconds(150), _ => heartbeats++);
+            Assert(!exit.TimedOut && exit.ExitCode == 0 && heartbeats >= 1, $"Expected >=1 heartbeat, got {heartbeats}");
+        });
+        Test("Published EXE and embedded PDB do not leak local build paths", () =>
+        {
+            var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..")).TrimEnd('\\', '/');
+            var parentSegment = Path.GetFileName(Path.GetDirectoryName(repoRoot)!);
+            var exeBytes = File.ReadAllBytes(binary);
+            var ascii = Encoding.ASCII.GetString(exeBytes);
+            if (!string.IsNullOrEmpty(parentSegment) && parentSegment.Length >= 4)
+                Assert(!ascii.Contains(parentSegment, StringComparison.OrdinalIgnoreCase), $"Published EXE leaked path segment: {parentSegment}");
+            var mpdbIndex = ascii.IndexOf("MPDB", StringComparison.Ordinal);
+            while (mpdbIndex >= 0)
+            {
+                try
+                {
+                    using var compressed = new MemoryStream(exeBytes, mpdbIndex + 8, exeBytes.Length - (mpdbIndex + 8));
+                    using var deflate = new System.IO.Compression.DeflateStream(compressed, System.IO.Compression.CompressionMode.Decompress);
+                    using var output = new MemoryStream();
+                    deflate.CopyTo(output);
+                    var pdbText = Encoding.UTF8.GetString(output.ToArray());
+                    Assert(!pdbText.Contains(repoRoot, StringComparison.OrdinalIgnoreCase) &&
+                           (string.IsNullOrEmpty(parentSegment) || parentSegment.Length < 4 || !pdbText.Contains(parentSegment, StringComparison.OrdinalIgnoreCase)),
+                        "Embedded PDB leaked local repository path");
+                }
+                catch (InvalidDataException) { }
+                mpdbIndex = ascii.IndexOf("MPDB", mpdbIndex + 4, StringComparison.Ordinal);
+            }
+        });
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed\nArtifacts: {testRoot}");
         File.WriteAllText(Path.Combine(testRoot, "results.json"), JsonSerializer.Serialize(new { Passed = passed, Failed = failed, Binary = binary, Sha256 = PathSafety.HashFile(binary) }));
         return failed == 0 ? 0 : 1;
@@ -401,11 +468,11 @@ public static class Program
         public InstallerExit Exit = new(0);
         public Action? AfterInstall;
         public Action<int>? OnSnapshot;
-        public bool LaunchFails;
+        public bool LaunchFails, SimulateHeartbeat;
         public IReadOnlyList<ProcessMatch> GetProcesses() { OnSnapshot?.Invoke(++SnapshotCalls); return []; }
         public void StopProcesses(IReadOnlyList<ProcessMatch> list, bool force) { StopCalls++; Assert(list.Count == 0, "Unexpected target in test"); }
-        public InstallerExit RunInstaller(ProcessStartInfo info, TimeSpan timeout)
-        { RunCalls++; LastStart = info; if (Exit.ExitCode == 0 && !Exit.TimedOut) CreateIdeTree(fixture.Ide); AfterInstall?.Invoke(); return Exit; }
+        public InstallerExit RunInstaller(ProcessStartInfo info, TimeSpan timeout, Action<TimeSpan>? onHeartbeat = null)
+        { RunCalls++; LastStart = info; if (SimulateHeartbeat) onHeartbeat?.Invoke(TimeSpan.FromSeconds(20)); if (Exit.ExitCode == 0 && !Exit.TimedOut) CreateIdeTree(fixture.Ide); AfterInstall?.Invoke(); return Exit; }
         public void LaunchIde(string root) { LaunchCalls++; if (LaunchFails) throw new IOException("fixture launch failure"); }
     }
 }
