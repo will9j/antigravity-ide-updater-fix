@@ -1,0 +1,411 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
+using AgyIdeFixer;
+
+namespace AgyIdeFixer.Tests;
+
+public static class Program
+{
+    private static string binary = "", testRoot = "";
+    private static int passed, failed;
+    public static int Main(string[] args)
+    {
+        binary = Path.GetFullPath(args[0]);
+        testRoot = Path.GetFullPath(Path.Combine("artifacts", "tests-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")));
+        Directory.CreateDirectory(testRoot);
+        Test("Published EXE version and help", () =>
+        {
+            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.1.1"), version.Output);
+            var help = Cli("--help");
+            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.1.1") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
+            Assert(!help.Output.Any(c => c >= 0x4E00 && c <= 0x9FFF), "CLI help must be in English");
+        });
+        Test("Published EXE starts without shared runtime lookup", () =>
+        {
+            var emptyRuntime = Path.Combine(testRoot, "empty-dotnet"); Directory.CreateDirectory(emptyRuntime);
+            var info = new ProcessStartInfo(binary) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            info.ArgumentList.Add("--version");
+            info.Environment["DOTNET_ROOT"] = emptyRuntime; info.Environment["DOTNET_ROOT_X64"] = emptyRuntime; info.Environment["DOTNET_MULTILEVEL_LOOKUP"] = "0";
+            using var process = Process.Start(info)!;
+            var output = process.StandardOutput.ReadToEndAsync(); var errors = process.StandardError.ReadToEndAsync();
+            Assert(process.WaitForExit(30000), "Self-contained startup timeout"); Task.WaitAll(output, errors);
+            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.1.1"), errors.Result);
+        });
+        Test("Reject legacy updater and gc switches", () =>
+        {
+            Assert(Cli("--inno-updater-mode").Exit == 1, "Legacy entry remains reachable");
+            Assert(Cli("--gc").Exit == 1, "GC entry remains reachable");
+        });
+        Test("Renamed published EXE cannot act as updater", () =>
+        {
+            var copy = Path.Combine(testRoot, "inno_updater.exe"); File.Copy(binary, copy);
+            Assert(RunProcess(copy, ["--version"]).Exit == 1, "Renamed updater mode allowed");
+        });
+        Test("Malformed arguments rejected", () =>
+        {
+            foreach (var values in new[] { new[] { "--installer-path=" }, new[] { "--ide-dir", "--yes" }, new[] { "prepare", "status" }, new[] { "--skip-signature" } })
+                Assert(!CliOptions.TryParse(values, out _, out _), string.Join(" ", values));
+        });
+        Test("Empty and wrong product targets refused", () =>
+        {
+            var empty = Path.Combine(testRoot, "empty"); Directory.CreateDirectory(empty);
+            Assert(IdeEnvironmentScanner.ResolveInstallDir(empty).InstallDir is null, "Empty target accepted");
+            File.WriteAllText(Path.Combine(empty, "Antigravity.exe"), "other app");
+            Assert(IdeEnvironmentScanner.ResolveInstallDir(empty).InstallDir is null, "Other app accepted");
+        });
+        Test("Production EXE refuses stage-only repair without mutations", () =>
+        {
+            var f = Fixture.Create(testRoot); var before = Fingerprint(f.Root);
+            var result = RunProcess(binary, f.Args("repair"));
+            Assert(result.Exit == 1 && Fingerprint(f.Root) == before && !Directory.Exists(f.Ide + ".agy-recovery"), result.Output);
+            Assert(CliFor(f, "status").Exit == 2, "Broken status must return 2");
+        });
+        Test("Stage is a candidate rather than complete installation", () =>
+        { var f = Fixture.Create(testRoot); Assert(IdeEnvironmentScanner.InspectStagedUpdate(f.Ide).State == StagingState.Candidate, "Misleading complete state"); });
+        Test("Official-only cache directory", () =>
+        {
+            var f = Fixture.Create(testRoot);
+            var bad = Path.Combine(f.Temp, "antigravity-insider-system-arm64"); Directory.CreateDirectory(bad);
+            File.Copy(binary, Path.Combine(bad, "AntigravitySetup-stable-fake.exe"));
+            Assert(IdeEnvironmentScanner.ScanCachedInstallerPaths(f.Temp).Count == 0, "Incompatible cache discovered");
+        });
+        Test("Production Authenticode rejects unsigned EXE", () => Assert(!Authenticode.IsTrustedGoogle(binary), "Unsigned test release trusted"));
+        Test("Publisher exact legal organization", () =>
+        {
+            Assert(Authenticode.IsGoogleSubject(new X500DistinguishedName("CN=Google LLC, O=Google LLC, C=US").RawData), "Google subject refused");
+            Assert(!Authenticode.IsGoogleSubject(new X500DistinguishedName("CN=Google LLC, O=Not Google LLC, C=US").RawData), "Wrong organization allowed");
+            Assert(!Authenticode.IsGoogleSubject(new X500DistinguishedName("CN=Google LLC Malware, O=Google LLC, C=US").RawData), "Substring publisher allowed");
+        });
+        foreach (var condition in new[] { "empty", "not-pe", "product", "description", "version", "signature", "downgrade" })
+        {
+            var name = condition;
+            Test("Installer rejection: " + name, () =>
+            {
+                var f = Fixture.Create(testRoot); f.AddInstaller();
+                if (name == "empty") File.WriteAllBytes(f.Installer!, []);
+                if (name == "not-pe") File.WriteAllBytes(f.Installer!, new byte[131072]);
+                var validator = new InstallerValidator(_ => name != "signature", _ => new(name == "product" ? "Antigravity" : "Antigravity IDE", name == "description" ? "Antigravity IDE" : "Antigravity IDE Setup", name == "version" ? "unknown" : "2.8.0"));
+                Throws(() => validator.Validate(f.Installer!, name == "downgrade" ? new Version(2, 9, 0) : null));
+            });
+        }
+        Test("Validated source records hash and version", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller();
+            var item = f.Validator.Validate(f.Installer!, new Version(2, 8, 0));
+            Assert(item.Version == new Version(2, 8, 0, 0) && item.Sha256 == PathSafety.HashFile(f.Installer!), "Validation fields wrong");
+        });
+        Test("Identity, signature and hash inspect the same locked file", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller(); var blocked = 0;
+            void ProbeWrite(string path) { try { File.AppendAllText(path, "tamper"); } catch (IOException) { blocked++; } }
+            var validator = new InstallerValidator(path => { ProbeWrite(path); return true; }, path => { ProbeWrite(path); return new("Antigravity IDE", "Antigravity IDE Setup", "2.8.0"); });
+            validator.Validate(f.Installer!, null);
+            Assert(blocked == 2, "File could change between metadata and signature verification");
+        });
+        Test("Legacy restore refuses missing or fabricated backup", () =>
+        {
+            var f = Fixture.Create(testRoot); File.WriteAllText(f.Updater, IdeEnvironmentScanner.LegacyMarker);
+            var before = PathSafety.HashFile(f.Updater);
+            Assert(!LegacyUpdaterRestore.Restore(f.Ide, false, []).Success, "Missing original allowed");
+            WritePe(Path.Combine(Path.GetDirectoryName(f.Updater)!, "inno_updater.orig.exe"));
+            Assert(!LegacyUpdaterRestore.Restore(f.Ide, false, []).Success && PathSafety.HashFile(f.Updater) == before, "Fabricated original restored");
+        });
+        Test("Cache sorting uses version rather than mtime", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller();
+            var older = Path.Combine(Path.GetDirectoryName(f.Installer!)!, "AntigravitySetup-stable-old.exe"); File.Copy(f.Installer!, older); File.SetLastWriteTime(older, DateTime.Now.AddDays(10));
+            var services = f.Services(validator: new InstallerValidator(_ => true, path => new("Antigravity IDE", "Antigravity IDE Setup", path.Contains("old") ? "2.8.0" : "2.9.0")));
+            Assert(IdeEnvironmentScanner.Scan(f.Options(), services).Installers[0].Version == new Version(2, 9, 0, 0), "Newest timestamp won");
+        });
+        Test("Prepare keeps comments and official updater", () =>
+        {
+            var f = Fixture.Create(testRoot); var updater = PathSafety.HashFile(f.Updater);
+            Assert(Execute(f, "prepare") == 0, "Prepare failed");
+            Assert(PathSafety.HashFile(f.Updater) == updater && File.ReadAllText(f.Settings).Contains("// keep"), "Updater or comments changed");
+            Assert(SettingsPatcher.Inspect(f.Settings).State == SettingsProtectionState.ProtectedFalse, "Setting not false");
+            Assert(Directory.Exists(Path.Combine(f.Ide, "_")), "Prepare touched stage");
+        });
+        foreach (var original in new[] { "{\"editor.fontSize\":14}", "{\"update.enableWindowsBackgroundUpdates\":true,\"editor.fontSize\":14}", "{\"update.enableWindowsBackgroundUpdates\":null}", "{\"update.enableWindowsBackgroundUpdates\":{\"x\":[1,2]}}" })
+        {
+            var content = original;
+            Test("Settings restore preserves later preferences: " + original, () =>
+            {
+                var f = Fixture.Create(testRoot); File.WriteAllText(f.Settings, content);
+                Assert(SettingsPatcher.EnsureBackgroundUpdatesDisabled(f.Settings, false).Success, "Patch failed");
+                var changed = File.ReadAllText(f.Settings).Replace("{", "{\n\"later.preference\":42,", StringComparison.Ordinal);
+                File.WriteAllText(f.Settings, changed);
+                Assert(SettingsPatcher.RestoreBackup(f.Settings, false).Success, "Restore failed");
+                using var restored = JsonDocument.Parse(File.ReadAllText(f.Settings));
+                Assert(restored.RootElement.GetProperty("later.preference").GetInt32() == 42, "Later preference lost");
+                using var previous = JsonDocument.Parse(content);
+                var existed = previous.RootElement.TryGetProperty(SettingsPatcher.SettingKey, out var oldValue);
+                Assert(restored.RootElement.TryGetProperty(SettingsPatcher.SettingKey, out var result) == existed, "Original presence not restored");
+                if (existed) Assert(result.GetRawText() == oldValue.GetRawText(), "Original value not restored");
+            });
+        }
+        Test("Restore new settings file keeps later content", () =>
+        {
+            var f = Fixture.Create(testRoot); File.Delete(f.Settings);
+            Assert(SettingsPatcher.EnsureBackgroundUpdatesDisabled(f.Settings, false).Success, "Create failed");
+            File.WriteAllText(f.Settings, File.ReadAllText(f.Settings).Replace("{", "{\n\"new\":true,"));
+            Assert(SettingsPatcher.RestoreBackup(f.Settings, false).Success && File.ReadAllText(f.Settings).Contains("\"new\":true"), "Created file content lost");
+        });
+        Test("Restore conflicts do not overwrite user changes", () =>
+        {
+            var f = Fixture.Create(testRoot); SettingsPatcher.EnsureBackgroundUpdatesDisabled(f.Settings, false);
+            File.WriteAllText(f.Settings, "{\"update.enableWindowsBackgroundUpdates\":true,\"new\":7}");
+            var before = File.ReadAllText(f.Settings);
+            Assert(!SettingsPatcher.RestoreBackup(f.Settings, false).Success && File.ReadAllText(f.Settings) == before, "Conflict overwritten");
+        });
+        Test("Duplicate update keys refused", () =>
+        {
+            var f = Fixture.Create(testRoot); File.WriteAllText(f.Settings, "{\"update.enableWindowsBackgroundUpdates\":true,\"update.enableWindowsBackgroundUpdates\":true}");
+            var before = File.ReadAllText(f.Settings);
+            Assert(!SettingsPatcher.EnsureBackgroundUpdatesDisabled(f.Settings, false).Success && File.ReadAllText(f.Settings) == before, "Duplicate keys rewritten");
+        });
+        Test("Dry run changes neither files nor processes", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller(); var before = Fingerprint(f.Root); var host = f.Host();
+            Assert(Execute(f, "repair", host, "--dry-run", "--launch", "--kill-ide") == 0, "Dry run failed");
+            Assert(Fingerprint(f.Root) == before && host.RunCalls == 0 && host.StopCalls == 0 && host.LaunchCalls == 0 && !Directory.Exists(f.Ide + ".agy-recovery"), "Dry run mutated");
+        });
+        Test("Official repair preserves user data, updater, old backups and _", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller(); var host = f.Host();
+            var updaterHash = PathSafety.HashFile(f.Updater);
+            Assert(Execute(f, "repair", host, "--launch") == 0, "Repair failed");
+            var backup = f.BackupRoot();
+            Assert(File.Exists(Path.Combine(backup, "manifest.json")) && File.Exists(Path.Combine(backup, "quarantined-staging", IdeEnvironmentScanner.MainExeName)), "Stage or manifest not retained");
+            Assert(File.ReadAllText(Path.Combine(f.Ide, "data", "personal.txt")) == "user-data", "Portable data lost");
+            Assert(File.Exists(Path.Combine(f.Ide, "_old_previous", "evidence.txt")), "Previous backup deleted");
+            Assert(PathSafety.HashFile(f.Updater) == updaterHash && host.LaunchCalls == 1, "Updater changed or launch omitted");
+            Assert(File.Exists(Path.Combine(backup, "user-data", "User", "settings.json")) && File.Exists(Path.Combine(backup, "extensions-and-profile", "extension.txt")), "Profile backups missing");
+            Assert(SettingsPatcher.Inspect(f.Settings).State == SettingsProtectionState.ProtectedFalse, "Setting not applied");
+            var arguments = host.LastStart!.ArgumentList;
+            Assert(arguments.Contains("/NORESTART") && arguments.Contains("/MERGETASKS=!runcode") && arguments.All(a => !a.StartsWith("/update=", StringComparison.OrdinalIgnoreCase)), "Unsafe installer arguments");
+        });
+        foreach (var mode in new[] { "failure", "timeout", "verification", "setting", "launch", "reboot" })
+        {
+            var selected = mode;
+            Test("Repair outcome: " + mode, () =>
+            {
+                var f = Fixture.Create(testRoot); f.AddInstaller(); var host = f.Host();
+                host.Exit = new(selected == "failure" ? 42 : selected == "reboot" ? 3010 : 0, selected == "timeout");
+                if (selected == "setting") host.AfterInstall = () => File.WriteAllText(f.Settings, "[");
+                if (selected == "launch") host.LaunchFails = true;
+                var services = f.Services(host, verify: selected == "verification" ? _ => ["bad payload"] : null);
+                var result = AgyIdeFixer.Program.Run(f.Args("repair", "--launch"), services);
+                Assert(result == (selected == "reboot" ? 3010 : 1), "Failure masked");
+                Assert(Directory.Exists(f.BackupRoot()), "Backup not retained");
+                if (selected is "failure" or "timeout" or "verification" or "reboot") Assert(host.LaunchCalls == 0 && File.ReadAllText(f.Settings).Contains("// keep"), "Later work ran after install failure");
+                if (selected == "setting") Assert(host.LaunchCalls == 0, "Launched after setting failure");
+            });
+        }
+        Test("Invalid settings stop before process and installer actions", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller(); File.WriteAllText(f.Settings, "["); var host = f.Host();
+            Assert(Execute(f, "repair", host) == 1 && host.StopCalls == 0 && host.RunCalls == 0 && !Directory.Exists(f.Ide + ".agy-recovery"), "Invalid settings allowed mutations");
+        });
+        Test("Healthy status and same-version update still apply requested setup", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller(); CreateIdeTree(f.Ide);
+            // Preserve original stage outside installation, as the tool itself does.
+            Directory.Move(Path.Combine(f.Ide, "_"), Path.Combine(f.Root, "retained-stage"));
+            var host = f.Host();
+            Assert(Execute(f, "update", host, "--launch") == 0 && host.RunCalls == 0 && host.LaunchCalls == 1, "Same-version update omitted setup or launch");
+            Assert(AgyIdeFixer.Program.Run(f.Args("status"), f.Services()) == 0, "Healthy status not zero");
+        });
+        Test("Backup preserves empty profile directories", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller();
+            Directory.CreateDirectory(Path.Combine(f.Profile, ".antigravity-ide", "empty"));
+            Assert(Execute(f, "repair") == 0 && Directory.Exists(Path.Combine(f.BackupRoot(), "extensions-and-profile", "empty")), "Empty folder not backed up");
+        });
+        Test("Production CLI cannot trust mock installer", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller(); var before = Fingerprint(f.Root);
+            Assert(CliFor(f, "repair").Exit == 1 && Fingerprint(f.Root) == before, "Production CLI accepted mocked trust");
+        });
+        Test("Duplicate false setting is not reported as protected", () =>
+        {
+            var f = Fixture.Create(testRoot); File.WriteAllText(f.Settings, "{\"update.enableWindowsBackgroundUpdates\":true,\"update.enableWindowsBackgroundUpdates\":false}");
+            Assert(SettingsPatcher.Inspect(f.Settings).State == SettingsProtectionState.InvalidJson, "Duplicate false key reported healthy");
+        });
+        Test("Source changes between scan and execution are refused", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller(); var host = f.Host();
+            host.OnSnapshot = call => { if (call == 1) File.AppendAllText(f.Installer!, "tamper"); };
+            Assert(Execute(f, "repair", host) == 1 && host.RunCalls == 0 && !Directory.Exists(f.Ide + ".agy-recovery"), "Changed source executed");
+        });
+        Test("Unrelated processes and same-name other installations excluded", () =>
+        {
+            var f = Fixture.Create(testRoot); var time = DateTime.UtcNow;
+            ProcessMatch[] processes = [new(10, 1, Path.Combine(f.Ide, IdeEnvironmentScanner.MainExeName), time), new(11, 10, Path.Combine(f.Ide, "child.exe"), time.AddSeconds(1)), new(12, 1, Path.Combine(f.Root, "other", IdeEnvironmentScanner.MainExeName), time), new(13, 1, Path.Combine(f.Temp, "other.tmp"), time), new(14, 1, null, time)];
+            Assert(ProcessDiscovery.MatchIde(processes, f.Ide).Select(x => x.Pid).Order().SequenceEqual(new[] { 10, 11 }), "Process scope too broad");
+            Assert(ProcessDiscovery.MatchSetups(processes, f.Ide, []).Count == 0, "Unrelated tmp selected");
+        });
+        Test("Installer descendants require correct target command line", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller(); var time = DateTime.UtcNow;
+            ProcessMatch[] list = [new(20, 1, f.Installer, time, $"\"{f.Installer}\" /dir=\"{f.Ide}\""), new(21, 20, Path.Combine(f.Temp, "is-child.tmp"), time.AddSeconds(1)), new(22, 1, f.Installer, time, $"\"{f.Installer}\" /dir=\"{f.Ide}-other\"")];
+            Assert(ProcessDiscovery.MatchSetups(list, f.Ide, [f.Installer!]).Select(x => x.Pid).Order().SequenceEqual(new[] { 20, 21 }), "Setup target matching wrong");
+        });
+        Test("Termination revalidates process identity", () =>
+        {
+            using var current = Process.GetCurrentProcess();
+            Throws(() => new WindowsRepairHost().StopProcesses([new(current.Id, 0, "C:\\wrong.exe", current.StartTime.ToUniversalTime())], true));
+        });
+        Test("Parallel installation mutation refused", () =>
+        {
+            var f = Fixture.Create(testRoot); using var held = InstallationLock.Acquire(f.Ide);
+            var rejected = Task.Run(() => { try { using var another = InstallationLock.Acquire(f.Ide); return false; } catch (IOException) { return true; } }).GetAwaiter().GetResult();
+            Assert(rejected, "Concurrent lock accepted");
+        });
+        Test("Real installer process timeout is bounded", () =>
+        {
+            var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "ping.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            info.ArgumentList.Add("127.0.0.1"); info.ArgumentList.Add("-n"); info.ArgumentList.Add("60");
+            var timer = Stopwatch.StartNew(); var result = new WindowsRepairHost().RunInstaller(info, TimeSpan.FromMilliseconds(100));
+            Assert(result.TimedOut && timer.Elapsed < TimeSpan.FromSeconds(15), "Timeout did not stop owned process");
+        });
+        Test("Core checksum corruption is detected", () =>
+        {
+            var f = Fixture.Create(testRoot); CreateIdeTree(f.Ide);
+            Assert(InstallationVerifier.Verify(f.Ide).Count == 0, "Valid fixture refused");
+            File.AppendAllText(Path.Combine(f.Ide, "resources", "app", "out", "main.js"), "corruption");
+            Assert(InstallationVerifier.Verify(f.Ide).Any(x => x.Contains("Checksum mismatch")), "Checksum corruption accepted");
+        });
+        Test("Boundary comparison does not accept sibling prefix", () =>
+        { Assert(!PathSafety.Within(Path.Combine(testRoot, "IDE-other", "x"), Path.Combine(testRoot, "IDE")), "Sibling prefix accepted"); });
+        Test("Restricted registry access falls back safely", () =>
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            var calls = 0;
+            var found = IdeEnvironmentScanner.RegistryInstallDirs((_, _) => ++calls <= 3 ? throw new System.Security.SecurityException("denied") : @"C:\Fallback\Antigravity IDE").ToArray();
+            Assert(found.Length > 0 && found[0] == @"C:\Fallback\Antigravity IDE", "Registry fallback failed");
+        });
+        Test("Trailing slash on install directory is normalized", () =>
+        {
+            var f = Fixture.Create(testRoot); f.AddInstaller(); var withSlash = f.Ide + Path.DirectorySeparatorChar;
+            var resolved = IdeEnvironmentScanner.ResolveInstallDir(withSlash);
+            Assert(resolved.InstallDir == f.Ide, $"Expected normalized {f.Ide}, got {resolved.InstallDir}");
+            var args = new[] { "repair", "--ide-dir", withSlash, "--settings-path", f.Settings, "--temp-dir", f.Temp, "--yes", "--no-pause" };
+            Assert(AgyIdeFixer.Program.Run(args, f.Services()) == 0, "Repair with trailing slash failed");
+            Assert(!Directory.Exists(Path.Combine(f.Ide, ".agy-recovery")) && Directory.Exists(f.BackupRoot()), "Backup placed inside install dir");
+        });
+        Test("Settings patcher distinguishes AccessDenied from MissingFile", () =>
+        {
+            var f = Fixture.Create(testRoot);
+            var missingInDir = Path.Combine(f.Root, "missing.json");
+            Assert(SettingsPatcher.Inspect(missingInDir).State == SettingsProtectionState.MissingFile, "Missing file in existing dir wrong");
+            var missingParent = Path.Combine(f.Root, "no-such-dir", "missing.json");
+            Assert(SettingsPatcher.Inspect(missingParent).State == SettingsProtectionState.MissingFile, "Missing parent dir wrong");
+            using (var lockStream = new FileStream(f.Settings, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert(SettingsPatcher.Inspect(f.Settings).State == SettingsProtectionState.AccessDenied, "Locked file not reported as AccessDenied");
+            }
+            Assert(SettingsPatcher.Inspect(f.Ide).State == SettingsProtectionState.AccessDenied, "Directory path falsely reported as MissingFile");
+            Assert(!SettingsPatcher.EnsureBackgroundUpdatesDisabled(f.Ide, true).Success, "Dry-run masked AccessDenied on inaccessible path");
+        });
+        Test("Orphaned processes inside install dir matched when main exe absent", () =>
+        {
+            var f = Fixture.Create(testRoot); var time = DateTime.UtcNow;
+            ProcessMatch[] processes =
+            [
+                new(30, 1, Path.Combine(f.Ide, "tools", "inno_updater.exe"), time),
+                new(31, 30, Path.Combine(f.Temp, "child.exe"), time.AddSeconds(1)),
+                new(32, 1, Path.Combine(f.Ide + "-other", "tools", "inno_updater.exe"), time),
+                new(33, 1, Path.Combine(f.Root, "antigravity", "Antigravity.exe"), time)
+            ];
+            Assert(ProcessDiscovery.MatchIde(processes, f.Ide).Select(x => x.Pid).Order().SequenceEqual(new[] { 30, 31 }), "Orphan matching wrong");
+        });
+        Console.WriteLine($"\nSummary: {passed} passed, {failed} failed\nArtifacts: {testRoot}");
+        File.WriteAllText(Path.Combine(testRoot, "results.json"), JsonSerializer.Serialize(new { Passed = passed, Failed = failed, Binary = binary, Sha256 = PathSafety.HashFile(binary) }));
+        return failed == 0 ? 0 : 1;
+    }
+    private static void Test(string name, Action test)
+    {
+        var stdout = Console.Out; var stderr = Console.Error;
+        using var output = new StringWriter();
+        Exception? failure = null;
+        try { Console.SetOut(output); Console.SetError(output); test(); passed++; }
+        catch (Exception ex) { failed++; failure = ex; }
+        finally { Console.SetOut(stdout); Console.SetError(stderr); }
+        File.AppendAllText(Path.Combine(testRoot, "cases.log"), name + Environment.NewLine + output + Environment.NewLine);
+        Console.WriteLine(failure is null ? "[PASS] " + name : "[FAIL] " + name + ": " + failure + Environment.NewLine + output);
+    }
+    private static void Assert(bool condition, string message) { if (!condition) throw new Exception(message); }
+    private static void Throws(Action action) { try { action(); } catch { return; } throw new Exception("Expected rejection"); }
+    private static (int Exit, string Output) Cli(string arg) => RunProcess(binary, [arg]);
+    private static (int Exit, string Output) CliFor(Fixture f, string command) => RunProcess(binary, f.Args(command));
+    private static (int Exit, string Output) RunProcess(string exe, IEnumerable<string> args)
+    {
+        var info = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var arg in args) info.ArgumentList.Add(arg);
+        using var process = Process.Start(info)!;
+        var stdout = process.StandardOutput.ReadToEndAsync(); var stderr = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(30000)) { process.Kill(); throw new Exception("Test subprocess timed out"); }
+        Task.WaitAll(stdout, stderr);
+        return (process.ExitCode, stdout.Result + stderr.Result);
+    }
+    private static int Execute(Fixture f, string command, FakeHost? host = null, params string[] extra) => AgyIdeFixer.Program.Run(f.Args(command, extra), f.Services(host));
+    private static string Fingerprint(string root) => string.Join("\n", Directory.GetFiles(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal).Select(p => Path.GetRelativePath(root, p) + ":" + PathSafety.HashFile(p)));
+    internal static void CreateIdeTree(string root)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "resources", "app", "out"));
+        WritePe(Path.Combine(root, IdeEnvironmentScanner.MainExeName));
+        foreach (var name in new[] { "main.js", "cli.js" }) File.WriteAllText(Path.Combine(root, "resources", "app", "out", name), "fixture");
+        var hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes("fixture"))).TrimEnd('=');
+        File.WriteAllText(Path.Combine(root, "resources", "app", "product.json"), JsonSerializer.Serialize(new { applicationName = "antigravity-ide", ideVersion = "2.8.0", version = "1.107.0", commit = "fixture", checksums = new Dictionary<string, string> { ["main.js"] = hash } }));
+        File.WriteAllText(Path.Combine(root, "resources", "app", "package.json"), "{\"version\":\"1.107.0\"}");
+        Directory.CreateDirectory(Path.Combine(root, "bin")); File.WriteAllText(Path.Combine(root, "bin", "antigravity-ide.cmd"), "fixture");
+        foreach (var name in new[] { "ffmpeg.dll", "icudtl.dat", "resources.pak", "v8_context_snapshot.bin" }) File.WriteAllText(Path.Combine(root, name), "fixture");
+    }
+    private static void WritePe(string path)
+    {
+        var bytes = new byte[131072]; bytes[0] = 0x4D; bytes[1] = 0x5A; bytes[60] = 0x80; bytes[128] = 0x50; bytes[129] = 0x45; bytes[132] = 0x64; bytes[133] = 0x86;
+        File.WriteAllBytes(path, bytes);
+    }
+    private sealed class Fixture
+    {
+        public string Root = "", Ide = "", Settings = "", Temp = "", Profile = "", Updater = "";
+        public string? Installer;
+        public InstallerValidator Validator => new(_ => true, _ => new("Antigravity IDE", "Antigravity IDE Setup", "2.8.0"));
+        public static Fixture Create(string root)
+        {
+            var f = new Fixture { Root = Path.Combine(root, Guid.NewGuid().ToString("N")) };
+            f.Ide = Path.Combine(f.Root, "Antigravity IDE"); f.Profile = Path.Combine(f.Root, "profile"); f.Settings = Path.Combine(f.Profile, "AppData", "Roaming", "Antigravity IDE", "User", "settings.json"); f.Temp = Path.Combine(f.Root, "Temp");
+            Directory.CreateDirectory(f.Temp); Directory.CreateDirectory(Path.GetDirectoryName(f.Settings)!);
+            CreateIdeTree(Path.Combine(f.Ide, "_"));
+            Directory.CreateDirectory(Path.Combine(f.Ide, "tools")); f.Updater = Path.Combine(f.Ide, "tools", "inno_updater.exe"); File.WriteAllText(f.Updater, "original-official-updater");
+            Directory.CreateDirectory(Path.Combine(f.Ide, "data")); File.WriteAllText(Path.Combine(f.Ide, "data", "personal.txt"), "user-data");
+            Directory.CreateDirectory(Path.Combine(f.Ide, "_old_previous")); File.WriteAllText(Path.Combine(f.Ide, "_old_previous", "evidence.txt"), "recovery-evidence");
+            Directory.CreateDirectory(Path.Combine(f.Profile, ".antigravity-ide")); File.WriteAllText(Path.Combine(f.Profile, ".antigravity-ide", "extension.txt"), "extensions");
+            File.WriteAllText(f.Settings, "{\n// keep\n\"editor.fontSize\":14\n}");
+            return f;
+        }
+        public void AddInstaller() { var cache = Path.Combine(Temp, "antigravity-stable-user-x64"); Directory.CreateDirectory(cache); Installer = Path.Combine(cache, "AntigravitySetup-stable-fixture.exe"); WritePe(Installer); }
+        public string[] Args(string command, params string[] extra) => new[] { command, "--ide-dir", Ide, "--settings-path", Settings, "--temp-dir", Temp, "--yes", "--no-pause" }.Concat(extra).ToArray();
+        public CliOptions Options() { CliOptions.TryParse(Args("status"), out var options, out _); return options; }
+        public FakeHost Host() => new(this);
+        public RepairServices Services(FakeHost? host = null, IInstallerValidator? validator = null, Func<string, IReadOnlyList<string>>? verify = null) => new() { Validator = validator ?? Validator, Host = host ?? Host(), Backups = new BackupService(Profile, false), VerifyInstallation = verify ?? InstallationVerifier.Verify };
+        public string BackupRoot() => Directory.GetDirectories(Ide + ".agy-recovery").Single();
+    }
+    private sealed class FakeHost(Fixture fixture) : IRepairHost
+    {
+        public int RunCalls, StopCalls, LaunchCalls, SnapshotCalls;
+        public ProcessStartInfo? LastStart;
+        public InstallerExit Exit = new(0);
+        public Action? AfterInstall;
+        public Action<int>? OnSnapshot;
+        public bool LaunchFails;
+        public IReadOnlyList<ProcessMatch> GetProcesses() { OnSnapshot?.Invoke(++SnapshotCalls); return []; }
+        public void StopProcesses(IReadOnlyList<ProcessMatch> list, bool force) { StopCalls++; Assert(list.Count == 0, "Unexpected target in test"); }
+        public InstallerExit RunInstaller(ProcessStartInfo info, TimeSpan timeout)
+        { RunCalls++; LastStart = info; if (Exit.ExitCode == 0 && !Exit.TimedOut) CreateIdeTree(fixture.Ide); AfterInstall?.Invoke(); return Exit; }
+        public void LaunchIde(string root) { LaunchCalls++; if (LaunchFails) throw new IOException("fixture launch failure"); }
+    }
+}

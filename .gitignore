@@ -1,0 +1,44 @@
+# Build & publish outputs
+[Bb]in/
+[Oo]bj/
+[Dd]ist/
+[Oo]ut/
+publish/
+artifacts/
+
+# Test results & coverage
+[Tt]est[Rr]esults*/
+coverage*/
+*.trx
+*.coverage
+*.coveragexml
+
+# .NET / NuGet / MSBuild temporary files
+project.lock.json
+project.fragment.lock.json
+*.nuget.props
+*.nuget.targets
+*.binlog
+
+# IDE & Editor directories
+.vs/
+.vscode/
+.idea/
+*.rsuser
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# Logs, backups, and runtime temp artifacts
+*.log
+*.bak
+*.tmp
+*.orig.exe
+_old_*/
+
+# OS metadata
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
