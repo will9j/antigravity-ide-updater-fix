@@ -40,27 +40,11 @@ public static class IdeEnvironmentScanner
     public static string GetDefaultSettingsPath() => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Antigravity IDE", "User", "settings.json");
     public static (string? InstallDir, string? Error) ResolveInstallDir(string? explicitDir)
     {
-        var candidates = string.IsNullOrWhiteSpace(explicitDir)
-            ? EnumerateDefaultInstallDirs()
-            : [explicitDir];
-        foreach (var candidate in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
-        {
-            var full = Path.GetFullPath(candidate);
-            var root = PathSafety.Same(full, Path.GetPathRoot(full)!) ? full : full.TrimEnd('\\', '/');
-            if (!Directory.Exists(root)) continue;
-            PathSafety.NoReparseAncestors(root);
-            if (PathSafety.Same(root, Path.GetPathRoot(root)!) || PathSafety.Same(root, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))) continue;
-            var installed = ReadMetadata(root);
-            var staged = ReadMetadata(Path.Combine(root, "_"));
-            if (installed?.ApplicationName == "antigravity-ide" || staged?.ApplicationName == "antigravity-ide") return (root, null);
-        }
+        var candidates = explicitDir is null ? new WindowsInstallationDiscovery().Discover()
+            : WindowsInstallationDiscovery.Collect([new(explicitDir, "Explicit --ide-dir")]);
+        if (candidates.Count == 1) return (candidates[0].InstallDir, null);
+        if (candidates.Count > 1) return (null, "Multiple IDE installations found; select one with --ide-dir.");
         return (null, "Safety refusal: no Antigravity IDE installation with matching product identity was found; empty directories and the standalone Antigravity App are not accepted.");
-    }
-    private static IEnumerable<string> EnumerateDefaultInstallDirs()
-    {
-        yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Antigravity IDE");
-        if (OperatingSystem.IsWindows())
-            foreach (var dir in RegistryInstallDirs()) yield return dir;
     }
     [SupportedOSPlatform("windows")]
     internal static IEnumerable<string> RegistryInstallDirs(Func<RegistryKey, string, string?>? readLocation = null)

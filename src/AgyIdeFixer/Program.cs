@@ -23,6 +23,11 @@ public static class Program
             if (options.Command == CliCommand.Version)
             { Console.WriteLine($"{ConsoleReporter.AppName} {ConsoleReporter.AppVersion}"); return 0; }
             if (options.Command == CliCommand.Help) { ConsoleReporter.PrintHelp(); return 0; }
+            if (options.Command is CliCommand.Backups or CliCommand.CleanupBackups)
+                return BackupManager.Run(options, services);
+            var selected = InstallationSelector.Select(options, services);
+            if (selected.Path is null) return selected.ExitCode;
+            options = options with { IdeDir = selected.Path };
             var report = IdeEnvironmentScanner.Scan(options, services);
             ConsoleReporter.PrintDiagnosis(report);
             if (report.InstallDir is null) return 1;
@@ -31,7 +36,6 @@ public static class Program
             if (options.Command == CliCommand.Auto)
             {
                 var action = options.InstallerPath is not null || !report.Healthy || report.StagedUpdate.State != StagingState.None ? CliCommand.Repair : CliCommand.Prepare;
-                if (!Confirm($"Run {action.ToString().ToLowerInvariant()}?", options)) return 1;
                 options = options with { Command = action };
             }
             if (options.DryRun)
@@ -42,12 +46,20 @@ public static class Program
                 ConsoleReporter.WriteStepResult(preview);
                 return preview.Success ? 0 : 1;
             }
+            if (options.Command is CliCommand.Repair or CliCommand.Update)
+                Console.WriteLine($"Full recovery backup destination: {report.InstallDir}.agy-recovery");
+            if (!Confirm($"Run {options.Command.ToString().ToLowerInvariant()} for {report.InstallDir}?", options, services.Interaction)) return 1;
             using var installationLock = InstallationLock.Acquire(report.InstallDir);
-            if (options.Command is CliCommand.Repair or CliCommand.Update) return DirectInstallerRunner.Repair(report, options, services);
+            if (options.Command is CliCommand.Repair or CliCommand.Update)
+            {
+                var result = DirectInstallerRunner.Repair(report, options, services);
+                // Repair has released its installer file handle before cleanup can be offered.
+                if (result == 0) BackupManager.OfferAfterRepair(report.InstallDir, options, services);
+                return result;
+            }
             PathSafety.NoReparseAncestors(report.SettingsPath);
             if (options.Command == CliCommand.Restore)
             {
-                if (!Confirm("Restore only the update setting changed by this tool and any recognized legacy updater backup?", options)) return 1;
                 var settings = SettingsPatcher.RestoreBackup(report.SettingsPath, false);
                 ConsoleReporter.WriteStepResult(settings);
                 if (!settings.Success) return 1;
@@ -63,12 +75,11 @@ public static class Program
         catch (Exception ex)
         { Console.Error.WriteLine($"[FAIL] {ex.Message}"); return 1; }
     }
-    private static bool Confirm(string prompt, CliOptions options)
+    private static bool Confirm(string prompt, CliOptions options, IUserInteraction interaction)
     {
         if (options.Yes || options.DryRun) return true;
-        if (Console.IsInputRedirected) return false;
-        Console.Write($"{prompt} [Enter to confirm / n to cancel] ");
-        var input = Console.ReadLine();
+        if (!interaction.CanPrompt) return false;
+        var input = interaction.ReadLine($"{prompt} [Enter to confirm / n to cancel] ");
         return input is not null && (input.Length == 0 || input.Equals("y", StringComparison.OrdinalIgnoreCase));
     }
 }

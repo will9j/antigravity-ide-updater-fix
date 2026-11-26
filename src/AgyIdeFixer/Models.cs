@@ -2,13 +2,15 @@ using System.Diagnostics;
 
 namespace AgyIdeFixer;
 
-public enum CliCommand { Auto, Status, Prepare, Repair, Update, Restore, Help, Version }
+public enum CliCommand { Auto, Status, Prepare, Repair, Update, Restore, Help, Version, Backups, CleanupBackups }
 public enum StagingState { None, Candidate, Incomplete }
 public enum SettingsProtectionState { MissingFile, Unprotected, ProtectedFalse, AccessDenied, InvalidJson }
 public sealed record ProductMetadata(string? IdeVersion, string? CoreVersion, string? Commit, string? ApplicationName);
 public sealed record StagedUpdateInfo(StagingState State, string StagingDir, ProductMetadata? Metadata, string? ValidationIssue);
 public sealed record ValidatedInstaller(string PackagePath, Version Version, string Sha256);
 public sealed record ProcessMatch(int Pid, int ParentPid, string? ExecutablePath, DateTime StartTimeUtc, string? CommandLine = null);
+public sealed record InstallationCandidate(string InstallDir, ProductMetadata? Metadata, StagedUpdateInfo StagedUpdate,
+    IReadOnlyList<string> Sources, bool Running);
 public sealed record DiagnosisReport(string? InstallDir, string? Error, bool Healthy, ProductMetadata? Metadata,
     StagedUpdateInfo StagedUpdate, IReadOnlyList<ValidatedInstaller> Installers, IReadOnlyList<string> InstallerErrors,
     SettingsProtectionState SettingsState, string SettingsPath, bool LegacyUpdater,
@@ -28,6 +30,8 @@ internal sealed class RepairServices
     internal IInstallerValidator Validator { get; init; } = new InstallerValidator();
     internal IRepairHost Host { get; init; } = new WindowsRepairHost();
     internal BackupService Backups { get; init; } = new();
+    internal IInstallationDiscovery Discovery { get; init; } = new WindowsInstallationDiscovery();
+    internal IUserInteraction Interaction { get; init; } = new ConsoleUserInteraction();
     internal Func<string, IReadOnlyList<string>> VerifyInstallation { get; init; } = InstallationVerifier.Verify;
     internal TimeSpan InstallerTimeout { get; init; } = TimeSpan.FromMinutes(10);
 }

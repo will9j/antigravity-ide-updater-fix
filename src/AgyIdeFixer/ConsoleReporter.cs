@@ -7,7 +7,7 @@ namespace AgyIdeFixer;
 public static class ConsoleReporter
 {
     public const string AppName = "antigravity-ide-updater-fix";
-    public static string AppVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.1.2";
+    public static string AppVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.0";
 
     public static void WriteProgress(string message) => Console.WriteLine($"[{DateTimeOffset.Now:O}] {message}");
 
@@ -40,6 +40,18 @@ public static class ConsoleReporter
         foreach (var issue in report.HealthIssues) Console.WriteLine($"Check: {issue}");
         if (report.Error is not null) Console.WriteLine($"Diagnosis error: {report.Error}");
     }
+    public static void PrintCandidates(IReadOnlyList<InstallationCandidate> candidates)
+    {
+        Console.WriteLine($"Detected IDE installations: {candidates.Count}");
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var candidate = candidates[i];
+            Console.WriteLine($"  {i + 1}. {candidate.InstallDir}");
+            Console.WriteLine($"     {IdeEnvironmentScanner.FormatVersion(candidate.Metadata ?? candidate.StagedUpdate.Metadata)}; " +
+                $"{(candidate.Metadata is null ? "staging only" : "installed")}; {(candidate.Running ? "running" : "not observed running")}");
+            Console.WriteLine($"     Sources: {string.Join(", ", candidate.Sources)}");
+        }
+    }
     public static void WriteStepResult(OperationResult result)
     {
         Console.WriteLine($"[{(result.Success ? "OK" : "FAIL")}] {result.Message}");
@@ -47,24 +59,29 @@ public static class ConsoleReporter
     }
     public static void PrintHelp() => Console.WriteLine($"""
         {AppName} v{AppVersion} — Windows x64 Official Installer Recovery
-        Usage: {AppName} [status|prepare|repair|update|restore] [options]
+        Usage: {AppName} [status|prepare|repair|update|restore|backups|cleanup-backups] [options]
           status   Read-only diagnosis; exit 0 healthy, 2 action needed, 1 error
           prepare  Disable Windows background staged updates only; keeps official updater and notifications
           repair   Verify signature, back up, quarantine _, run official installer, verify, and configure
           update   Same as repair; refuses downgrades and skips reinstall if already healthy on same version
           restore  Restore only the setting modified by this tool and any recognized legacy updater backup
+          backups  List recovery backups, sizes, outcomes, and cleanup eligibility (read-only)
+          cleanup-backups  Permanently delete explicitly selected successful recovery backups
         Options:
           --ide-dir <path>         Existing, verified Antigravity IDE installation directory
           --settings-path <path>   Explicit JSONC settings.json path
           --temp-dir <path>        Cache root directory; searches only antigravity-stable-user-x64
           --installer-path <path>  Explicit official installer path; still verified for signature and version
+          --backup-id <id>         Exact folder identifier for cleanup-backups (never a path)
           --dry-run                Preview actions without creating backups or modifying files/processes
           --kill-ide               Allow terminating verified target IDE/setup processes
           --launch                 Launch Antigravity IDE after verified repair/update
-          -y, --yes                Confirm interactive prompts (does not imply --kill-ide)
+          -y, --yes                Confirm action; never choose between installations or auto-delete after repair
           --no-pause               Do not wait for Enter before exiting
           --help / --version       Show help or version
-        Backups are kept outside the install directory in <install-dir>.agy-recovery and are never auto-deleted.
+        Multiple installations require an interactive choice or --ide-dir; running/default locations have no priority.
+        Backups are kept in <install-dir>.agy-recovery. Successful backups can be permanently deleted after confirmation.
+        cleanup-backups --yes requires --ide-dir and --backup-id. Failed/incomplete/in-use backups are protected.
         Legacy updater shims, manual _ swaps, and --gc mode have been removed. Exit 3010 means reboot required (no auto-reboot).
         """);
 }

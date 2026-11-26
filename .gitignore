@@ -42,3 +42,6 @@ Thumbs.db
 ehthumbs.db
 Desktop.ini
 .DS_Store
+
+# Local Setting
+AGENTS.md

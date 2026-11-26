@@ -7,7 +7,7 @@ using AgyIdeFixer;
 
 namespace AgyIdeFixer.Tests;
 
-public static class Program
+public static partial class Program
 {
     private static string binary = "", testRoot = "";
     private static int passed, failed;
@@ -18,9 +18,9 @@ public static class Program
         Directory.CreateDirectory(testRoot);
         Test("Published EXE version and help", () =>
         {
-            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.1.2"), version.Output);
+            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.2.0"), version.Output);
             var help = Cli("--help");
-            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.1.2") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
+            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.2.0") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
             Assert(!help.Output.Any(c => c >= 0x4E00 && c <= 0x9FFF), "CLI help must be in English");
         });
         Test("Published EXE starts without shared runtime lookup", () =>
@@ -32,7 +32,7 @@ public static class Program
             using var process = Process.Start(info)!;
             var output = process.StandardOutput.ReadToEndAsync(); var errors = process.StandardError.ReadToEndAsync();
             Assert(process.WaitForExit(30000), "Self-contained startup timeout"); Task.WaitAll(output, errors);
-            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.1.2"), errors.Result);
+            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.2.0"), errors.Result);
         });
         Test("Reject legacy updater and gc switches", () =>
         {
@@ -389,6 +389,7 @@ public static class Program
                 mpdbIndex = ascii.IndexOf("MPDB", mpdbIndex + 4, StringComparison.Ordinal);
             }
         });
+        RunDiscoveryAndCleanupTests();
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed\nArtifacts: {testRoot}");
         File.WriteAllText(Path.Combine(testRoot, "results.json"), JsonSerializer.Serialize(new { Passed = passed, Failed = failed, Binary = binary, Sha256 = PathSafety.HashFile(binary) }));
         return failed == 0 ? 0 : 1;
@@ -468,8 +469,9 @@ public static class Program
         public InstallerExit Exit = new(0);
         public Action? AfterInstall;
         public Action<int>? OnSnapshot;
+        public IReadOnlyList<ProcessMatch> Processes = [];
         public bool LaunchFails, SimulateHeartbeat;
-        public IReadOnlyList<ProcessMatch> GetProcesses() { OnSnapshot?.Invoke(++SnapshotCalls); return []; }
+        public IReadOnlyList<ProcessMatch> GetProcesses() { OnSnapshot?.Invoke(++SnapshotCalls); return Processes; }
         public void StopProcesses(IReadOnlyList<ProcessMatch> list, bool force) { StopCalls++; Assert(list.Count == 0, "Unexpected target in test"); }
         public InstallerExit RunInstaller(ProcessStartInfo info, TimeSpan timeout, Action<TimeSpan>? onHeartbeat = null)
         { RunCalls++; LastStart = info; if (SimulateHeartbeat) onHeartbeat?.Invoke(TimeSpan.FromSeconds(20)); if (Exit.ExitCode == 0 && !Exit.TimedOut) CreateIdeTree(fixture.Ide); AfterInstall?.Invoke(); return Exit; }

@@ -71,7 +71,7 @@ internal static class ProcessDiscovery
         } while (changed);
         return matches.Values.ToArray();
     }
-    private static IEnumerable<string> SplitArguments(string commandLine)
+    internal static IEnumerable<string> SplitArguments(string commandLine)
     {
         var argv = CommandLineToArgvW(commandLine, out var count);
         if (argv == IntPtr.Zero) yield break;

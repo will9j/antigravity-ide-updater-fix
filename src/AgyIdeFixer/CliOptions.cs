@@ -2,7 +2,8 @@ namespace AgyIdeFixer;
 
 public sealed record CliOptions(CliCommand Command = CliCommand.Auto, string? IdeDir = null,
     string? SettingsPath = null, string? TempDir = null, string? InstallerPath = null,
-    bool Yes = false, bool DryRun = false, bool LaunchAfter = false, bool NoPause = false, bool KillIde = false)
+    bool Yes = false, bool DryRun = false, bool LaunchAfter = false, bool NoPause = false, bool KillIde = false,
+    string? BackupId = null)
 {
     public static bool TryParse(string[] args, out CliOptions options, out string? error)
     {
@@ -17,6 +18,7 @@ public sealed record CliOptions(CliCommand Command = CliCommand.Auto, string? Id
             {
                 "status" => CliCommand.Status, "prepare" => CliCommand.Prepare, "repair" => CliCommand.Repair,
                 "update" => CliCommand.Update, "restore" => CliCommand.Restore,
+                "backups" => CliCommand.Backups, "cleanup-backups" => CliCommand.CleanupBackups,
                 "help" or "--help" or "-h" or "/?" => CliCommand.Help,
                 "--version" or "-v" => CliCommand.Version, _ => (CliCommand?)null
             };
@@ -37,7 +39,7 @@ public sealed record CliOptions(CliCommand Command = CliCommand.Auto, string? Id
             }
             var equal = arg.IndexOf('=');
             var flag = (equal < 0 ? arg : arg[..equal]).ToLowerInvariant();
-            if (flag is not ("--ide-dir" or "--settings-path" or "--temp-dir" or "--installer-path"))
+            if (flag is not ("--ide-dir" or "--settings-path" or "--temp-dir" or "--installer-path" or "--backup-id"))
             { error = $"Unknown argument: {arg}. Legacy updater shim and --gc modes have been removed."; return false; }
             string value;
             if (equal >= 0) value = arg[(equal + 1)..];
@@ -49,11 +51,17 @@ public sealed record CliOptions(CliCommand Command = CliCommand.Auto, string? Id
                 "--ide-dir" => options with { IdeDir = value },
                 "--settings-path" => options with { SettingsPath = value },
                 "--temp-dir" => options with { TempDir = value },
+                "--backup-id" => options with { BackupId = value },
                 _ => options with { InstallerPath = value }
             };
         }
         if (options.InstallerPath is not null && options.Command is not (CliCommand.Auto or CliCommand.Status or CliCommand.Repair or CliCommand.Update))
         { error = "--installer-path is only valid for diagnosis, repair, or update."; return false; }
+        if (options.BackupId is not null && (options.Command != CliCommand.CleanupBackups || !BackupManager.IsBackupId(options.BackupId)))
+        { error = "--backup-id requires cleanup-backups and an exact backup folder identifier (no paths)."; return false; }
+        if (options.Command is CliCommand.Backups or CliCommand.CleanupBackups &&
+            (options.SettingsPath is not null || options.TempDir is not null || options.KillIde || options.LaunchAfter))
+        { error = "Backup management accepts --ide-dir, --backup-id (cleanup only), --yes, --dry-run, and --no-pause."; return false; }
         return true;
     }
 }
