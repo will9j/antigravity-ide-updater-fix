@@ -14,7 +14,7 @@ Windows x64 的 Antigravity IDE 官方安裝包救援與背景更新防護工具
 
 ```powershell
 .\dist\antigravity-ide-updater-fix.exe status --no-pause
-.\dist\antigravity-ide-updater-fix.exe repair --installer-path 'C:\path\AntigravitySetup-stable-COMMIT.exe' --yes --no-pause
+.\dist\antigravity-ide-updater-fix.exe repair --installer-path 'C:\path\AntigravitySetup-stable-COMMIT.exe' --no-backup --yes --no-pause
 .\dist\antigravity-ide-updater-fix.exe prepare --yes --no-pause
 .\dist\antigravity-ide-updater-fix.exe repair --ide-dir 'D:\Apps\AntigravityIDE' --installer-path 'C:\path\AntigravitySetup-stable-COMMIT.exe'
 ```
@@ -35,11 +35,15 @@ Windows x64 的 Antigravity IDE 官方安裝包救援與背景更新防護工具
 
 救援目錄新增 `installer-settings.inf`、`placement-before.json` 與 `placement-after.json`；`operation.json` 記錄選定路徑、原始／目標版本、參數及通過的放置位置檢查。缺少目的地證據或發生任何不符時回傳失敗、保留復原資料，不繼續啟動或提供成功備份清理。這些執行紀錄包含真實本機路徑，應只保留在本機。核對範圍是已知、預設及偵測到的位置，並非限制整台電腦寫入的沙箱；安裝器出現非預期副作用時會回報，不宣稱自動回滾。
 
+IDE 可能在執行時登記 `antigravity-ide:` 網址協定，造成安裝後仍殘留舊位置的命令。目的地、登錄、版本與核心檢查通過後，修復只會遷移具有可辨識 IDE 參數、且指向已知 IDE 安裝的既有目前使用者協定入口。保留原參數與登錄快照，記錄變更前後資料，再重新核對全部啟動入口。無法辨識的入口不改寫，並判定驗收失敗。
+
 `repair` 與 `update` 未指定安裝包時，只搜尋 `%TEMP%\antigravity-stable-user-x64\AntigravitySetup-stable-*.exe`。安裝包必須通過 Windows Authenticode、`Google LLC` 發行者、`Antigravity IDE Setup` 產品識別與版本檢查。按版本選擇（而非修改時間），拒絕降版；不接受略過驗簽參數。安裝器本身可能是 x86 Inno stub，不代表 IDE 的架構；本版目標為 Windows x64、`stable`、user 安裝。
 
-安裝前備份安裝目錄、`%USERPROFILE%\AppData\Roaming\Antigravity IDE`、`%USERPROFILE%\.antigravity-ide`、指定設定檔（若位於前述目錄外）與相關 `HKCU` 登錄資訊，並逐檔進行 SHA-256 校驗。備份保留於安裝目錄外的 `<安裝路徑>.agy-recovery\<時間>-<識別碼>`（為維持向後相容而保留 `.agy-recovery` 後綴），不自動刪除。需要足夠空間容納完整備份及 2 GiB 安裝工作空間。遇到檔案系統連結（Reparse Point / Symlink）或備份失敗時立即停止。
+**v1.2.2** 完整備份改為選用。確定需要安裝時，互動提示 `Create a full recovery backup? [y/N]`，直接 Enter 略過。指定 `--backup` 才完整複製安裝目錄、`%USERPROFILE%\AppData\Roaming\Antigravity IDE`、`%USERPROFILE%\.antigravity-ide`、外部設定檔及相關登錄，並逐檔進行 SHA-256 校驗；`--no-backup` 略過這些目錄複製與大量備份雜湊。`--yes` 不代選備份，非互動安裝必須明確指定其中一個互斥旗標。同版本略過重裝時不詢問；預覽不詢問也不寫入。
 
-備份完成後，原始 `_` 移入備份的 `quarantined-staging`，完整複本也保留於 `installation\_`。接著以 `/NORESTART`、`/NOCLOSEAPPLICATIONS` 直接執行官方安裝程式，不帶 `/update=`；沿用既有安裝 tasks，只取消自動啟動（`/MERGETASKS=!runcode`）。十分鐘逾時會停止自己啟動且可識別的安裝程序，保留日誌與備份。失敗不宣稱自動回滾，不繼續修改設定或啟動 IDE。
+兩種模式都將復原資料保存在安裝目錄外的 `<安裝路徑>.agy-recovery\<時間>-<識別碼>`。略過完整備份仍保留單份設定檔快照、相關登錄匯出、已驗證安裝包副本、作業日誌與路徑驗收資料，但無法完整還原舊 IDE、個人資料與擴充套件。仍會進行僅讀取中繼資料的檔案系統連結檢查。空間需求為安裝包、設定快照及 2 GiB 工作空間；完整模式另加全部備份資料的容量。明選完整備份後若備份失敗，會停止安裝，不自動改成略過。
+
+原始 `_` 仍移入 `quarantined-staging` 保全。完整模式另保留 `installation\_` 的校驗副本；僅作業紀錄模式只移動原件，不再重複複製。接著以 `/NORESTART`、`/NOCLOSEAPPLICATIONS` 直接執行官方安裝程式，不帶 `/update=`；沿用既有安裝 tasks，只取消自動啟動（`/MERGETASKS=!runcode`）。十分鐘逾時會停止自己啟動且可識別的安裝程序，保留所有復原資料。失敗不宣稱自動回滾，不繼續修改設定或啟動 IDE。
 
 成功後驗證 x64 主程式、產品版本、必要資源及 `product.json` 列出的核心校驗，並設定 `"update.enableWindowsBackgroundUpdates": false`。此設定關閉 Windows 背景分段更新，正常的更新檢查與提醒保留。其他故障仍可能發生。
 
@@ -48,13 +52,13 @@ Windows x64 的 Antigravity IDE 官方安裝包救援與背景更新防護工具
 | 無參數 | 診斷並建議 `repair`、可用的較新版 `update` 或僅設定的 `prepare` |
 | `status` | 唯讀診斷；`0`=健康且設定完成，`2`=待救援／待設定，`1`=診斷失敗 |
 | `prepare` | 只修補背景更新設定，保留 JSONC 註解與其他偏好 |
-| `repair` | 驗簽、備份、保全 `_`、官方安裝、校驗及設定 |
+| `repair` | 驗簽、選用完整備份、保全 `_`、官方安裝、校驗及設定 |
 | `update` | 同 `repair`；相同版本且健康時略過重裝 |
 | `restore` | 只還原工具修改的設定值；可還原可識別的 v1.0 更新器備份 |
 | `backups` | 唯讀列出救援備份、容量、結果與可清理狀態 |
 | `cleanup-backups` | 永久刪除明確選取且修復成功的救援備份 |
 
-選項：`--ide-dir`、`--settings-path`、`--temp-dir`、`--installer-path`、`--backup-id`（僅供清理）、`--dry-run`、`--kill-ide`、`--launch`、`-y` / `--yes`、`--no-pause`、`--help`、`--version`。
+選項：`--ide-dir`、`--settings-path`、`--temp-dir`、`--installer-path`、`--backup`、`--no-backup`、`--backup-id`（僅供清理）、`--dry-run`、`--kill-ide`、`--launch`、`-y` / `--yes`、`--no-pause`、`--help`、`--version`。
 
 `--dry-run` 不建立備份、不移動檔案、不終止程序或啟動安裝器。`--yes` 不代表允許強制終止程序；`--kill-ide` 才允許強制結束已確認屬於目標的程序。操作失敗與選用的 `--launch` 啟動失敗回傳 `1`；官方安裝要求重開機回傳 `3010`，工具不會自動重開機。
 
@@ -66,7 +70,9 @@ Windows x64 的 Antigravity IDE 官方安裝包救援與背景更新防護工具
 
 ### 確認後清理備份
 
-互動式修復成功後會列出備份，可輸入編號選取多份（以逗號分隔）；直接 Enter 保留全部。工具顯示完整路徑與容量後，必須輸入 `DELETE` 才會永久刪除並釋放空間。使用 `--yes` 或重新導向輸入時，修復會保留備份並列出清理指令。清理失敗獨立回報，不改變已成功的修復結果。
+選用完整備份的互動式修復成功後會列出備份，可輸入編號選取多份（以逗號分隔）；直接 Enter 保留全部。工具顯示完整路徑與容量後，必須輸入 `DELETE` 才會永久刪除並釋放空間。使用 `--yes` 或重新導向輸入時，修復會保留備份並列出清理指令。清理失敗獨立回報，不改變已成功的修復結果。
+
+僅作業紀錄模式只列出復原目錄，不追加完整備份的刪除提示。`backups` 會區分完整備份與 `operation records (no full backup)`，兩種成功資料都可明確選取清理。新版 manifest 格式 2 記錄 `full`／`records-only`，分別使用 `backup-complete`／`recovery-ready` 狀態；舊版完整備份格式仍可辨識。失敗、未完成的紀錄繼續保護，手動命名的既有目錄不自動刪除。
 
 ```powershell
 .\dist\antigravity-ide-updater-fix.exe backups --ide-dir 'D:\Apps\AntigravityIDE'

@@ -7,7 +7,7 @@ namespace AgyIdeFixer;
 public static class ConsoleReporter
 {
     public const string AppName = "antigravity-ide-updater-fix";
-    public static string AppVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.1";
+    public static string AppVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.2";
 
     public static void WriteProgress(string message) => Console.WriteLine($"[{DateTimeOffset.Now:O}] {message}");
 
@@ -63,7 +63,7 @@ public static class ConsoleReporter
           (none)   Recommend repair, update to a newer trusted installer, or settings-only preparation
           status   Read-only diagnosis; exit 0 healthy, 2 action needed, 1 error
           prepare  Disable Windows background staged updates only; keeps official updater and notifications
-          repair   Verify signature, back up, quarantine _, run official installer, verify, and configure
+          repair   Verify signature, choose optional full backup, preserve _, install, verify, and configure
           update   Same as repair; refuses downgrades and skips reinstall if already healthy on same version
           restore  Restore only the setting modified by this tool and any recognized legacy updater backup
           backups  List recovery backups, sizes, outcomes, and cleanup eligibility (read-only)
@@ -74,14 +74,17 @@ public static class ConsoleReporter
           --temp-dir <path>        Cache root directory; searches only antigravity-stable-user-x64
           --installer-path <path>  Explicit official installer path; still verified for signature and version
           --backup-id <id>         Exact folder identifier for cleanup-backups (never a path)
+          --backup                 Create a full verified backup before installation
+          --no-backup              Skip full data copying; retain settings/registry snapshots and operation records
           --dry-run                Preview actions without creating backups or modifying files/processes
           --kill-ide               Allow terminating verified target IDE/setup processes
           --launch                 Launch Antigravity IDE after verified repair/update
-          -y, --yes                Confirm action; never choose between installations or auto-delete after repair
+          -y, --yes                Confirm action; does not choose installation, backup policy, or delete backups
           --no-pause               Do not wait for Enter before exiting
           --help / --version       Show help or version
         Multiple installations require an interactive choice or --ide-dir; running/default locations have no priority.
         Installation is pinned to the selected path; /SAVEINF, other installation locations, and registration are checked before success.
+        Full backup prompt defaults to No. Unattended installation requires --backup or --no-backup explicitly.
         Backups are kept in <install-dir>.agy-recovery. Successful backups can be permanently deleted after confirmation.
         cleanup-backups --yes requires --ide-dir and --backup-id. Failed/incomplete/in-use backups are protected.
         Legacy updater shims, manual _ swaps, and --gc mode have been removed. Exit 3010 means reboot required (no auto-reboot).

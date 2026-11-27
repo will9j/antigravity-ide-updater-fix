@@ -53,14 +53,17 @@ public static class Program
                 return preview.Success ? 0 : 1;
             }
             if (options.Command is CliCommand.Repair or CliCommand.Update)
-                Console.WriteLine($"Full recovery backup destination: {report.InstallDir}.agy-recovery");
+                Console.WriteLine($"Recovery records destination: {report.InstallDir}.agy-recovery");
             if (!Confirm($"Run {options.Command.ToString().ToLowerInvariant()} for {report.InstallDir}?", options, services.Interaction)) return 1;
+            if (options.Command is CliCommand.Repair or CliCommand.Update && DirectInstallerRunner.NeedsInstall(report, options))
+                options = options with { FullBackup = ChooseFullBackup(options, services.Interaction) };
             using var installationLock = InstallationLock.Acquire(report.InstallDir);
             if (options.Command is CliCommand.Repair or CliCommand.Update)
             {
+                var performedInstall = DirectInstallerRunner.NeedsInstall(report, options);
                 var result = DirectInstallerRunner.Repair(report, options, services);
                 // Repair has released its installer file handle before cleanup can be offered.
-                if (result == 0) BackupManager.OfferAfterRepair(report.InstallDir, options, services);
+                if (result == 0 && performedInstall && options.FullBackup is true) BackupManager.OfferAfterRepair(report.InstallDir, options, services);
                 return result;
             }
             PathSafety.NoReparseAncestors(report.SettingsPath);
@@ -87,6 +90,21 @@ public static class Program
             return CliCommand.Repair;
         return Version.TryParse(report.Metadata?.IdeVersion, out var current) && report.Installers.Count > 0 &&
             report.Installers[0].Version > InstallerValidator.Normalize(current) ? CliCommand.Update : CliCommand.Prepare;
+    }
+    private static bool ChooseFullBackup(CliOptions options, IUserInteraction interaction)
+    {
+        if (options.FullBackup.HasValue) return options.FullBackup.Value;
+        if (options.Yes || !interaction.CanPrompt)
+            throw new ArgumentException("Unattended installation requires --backup or --no-backup; --yes does not choose backup policy.");
+        Console.WriteLine("Full backup copies the IDE, user data, and extensions. Skipping keeps settings/registry snapshots and operation records only; a full restore will not be available.");
+        while (true)
+        {
+            var input = interaction.ReadLine("Create a full recovery backup? [y/N] ")?.Trim();
+            if (input is null) throw new IOException("Backup choice cancelled; installation was not started.");
+            if (input.Length == 0 || input.Equals("n", StringComparison.OrdinalIgnoreCase) || input.Equals("no", StringComparison.OrdinalIgnoreCase)) return false;
+            if (input.Equals("y", StringComparison.OrdinalIgnoreCase) || input.Equals("yes", StringComparison.OrdinalIgnoreCase)) return true;
+            Console.WriteLine("Enter y for a full backup or n/Enter to skip it.");
+        }
     }
     private static bool Confirm(string prompt, CliOptions options, IUserInteraction interaction)
     {

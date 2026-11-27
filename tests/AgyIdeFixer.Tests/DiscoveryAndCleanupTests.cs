@@ -45,7 +45,7 @@ public static partial class Program
             var interaction = new ScriptedInteraction(index.ToString(), "", "");
             var host = f.Host();
             var services = SelectionServices(f, discovery, interaction, host);
-            string[] args = ["repair", "--settings-path", f.Settings, "--temp-dir", f.Temp, "--no-pause"];
+            string[] args = ["repair", "--settings-path", f.Settings, "--temp-dir", f.Temp, "--no-pause", "--backup"];
             Assert(AgyIdeFixer.Program.Run(args, services) == 0, "Custom repair failed");
             Assert(host.LastStart!.ArgumentList.Contains("/DIR=" + f.Ide), "Installer was sent to another path");
             using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(f.BackupRoot(), "manifest.json")));
@@ -78,7 +78,7 @@ public static partial class Program
             var cancel = SelectionServices(f, none, new ScriptedInteraction(""), host);
             Assert(AgyIdeFixer.Program.Run(["repair"], cancel) == 1 && Fingerprint(f.Root) == before, "Cancelled target selection changed data");
             var manual = SelectionServices(f, none, new ScriptedInteraction("p", f.Ide, "", ""), host);
-            Assert(AgyIdeFixer.Program.Run(["repair", "--settings-path", f.Settings, "--temp-dir", f.Temp], manual) == 0, "Manual custom path failed");
+            Assert(AgyIdeFixer.Program.Run(["repair", "--settings-path", f.Settings, "--temp-dir", f.Temp, "--backup"], manual) == 0, "Manual custom path failed");
         });
         Test("Recovery copies, nested staging and wrong products cannot be installation candidates", () =>
         {

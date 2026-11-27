@@ -19,9 +19,9 @@ public static partial class Program
         Directory.CreateDirectory(testRoot);
         Test("Published EXE version and help", () =>
         {
-            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.2.1"), version.Output);
+            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.2.2"), version.Output);
             var help = Cli("--help");
-            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.2.1") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
+            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.2.2") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
             Assert(!help.Output.Any(c => c >= 0x4E00 && c <= 0x9FFF), "CLI help must be in English");
         });
         Test("Published EXE starts without shared runtime lookup", () =>
@@ -33,7 +33,7 @@ public static partial class Program
             using var process = Process.Start(info)!;
             var output = process.StandardOutput.ReadToEndAsync(); var errors = process.StandardError.ReadToEndAsync();
             Assert(process.WaitForExit(30000), "Self-contained startup timeout"); Task.WaitAll(output, errors);
-            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.2.1"), errors.Result);
+            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.2.2"), errors.Result);
         });
         Test("Reject legacy updater and gc switches", () =>
         {
@@ -293,7 +293,7 @@ public static partial class Program
             var f = Fixture.Create(testRoot); f.AddInstaller(); var withSlash = f.Ide + Path.DirectorySeparatorChar;
             var resolved = IdeEnvironmentScanner.ResolveInstallDir(withSlash);
             Assert(resolved.InstallDir == f.Ide, $"Expected normalized {f.Ide}, got {resolved.InstallDir}");
-            var args = new[] { "repair", "--ide-dir", withSlash, "--settings-path", f.Settings, "--temp-dir", f.Temp, "--yes", "--no-pause" };
+            var args = new[] { "repair", "--ide-dir", withSlash, "--settings-path", f.Settings, "--temp-dir", f.Temp, "--yes", "--no-pause", "--backup" };
             Assert(AgyIdeFixer.Program.Run(args, f.Services()) == 0, "Repair with trailing slash failed");
             Assert(!Directory.Exists(Path.Combine(f.Ide, ".agy-recovery")) && Directory.Exists(f.BackupRoot()), "Backup placed inside install dir");
         });
@@ -392,6 +392,8 @@ public static partial class Program
         });
         RunDiscoveryAndCleanupTests();
         RunPlacementTests();
+        RunOptionalBackupTests();
+        RunRuntimeProtocolTests();
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed\nArtifacts: {testRoot}");
         File.WriteAllText(Path.Combine(testRoot, "results.json"), JsonSerializer.Serialize(new { Passed = passed, Failed = failed, Binary = binary, Sha256 = PathSafety.HashFile(binary) }));
         return failed == 0 ? 0 : 1;
@@ -458,7 +460,8 @@ public static partial class Program
             return f;
         }
         public void AddInstaller() { var cache = Path.Combine(Temp, "antigravity-stable-user-x64"); Directory.CreateDirectory(cache); Installer = Path.Combine(cache, "AntigravitySetup-stable-fixture.exe"); WritePe(Installer); }
-        public string[] Args(string command, params string[] extra) => new[] { command, "--ide-dir", Ide, "--settings-path", Settings, "--temp-dir", Temp, "--yes", "--no-pause" }.Concat(extra).ToArray();
+        public string[] Args(string command, params string[] extra) => new[] { command, "--ide-dir", Ide, "--settings-path", Settings, "--temp-dir", Temp, "--yes", "--no-pause" }
+            .Concat(command is "repair" or "update" ? new[] { "--backup" } : Array.Empty<string>()).Concat(extra).ToArray();
         public CliOptions Options() { CliOptions.TryParse(Args("status"), out var options, out _); return options; }
         public FakeHost Host() => new(this);
         public RepairServices Services(FakeHost? host = null, IInstallerValidator? validator = null, Func<string, IReadOnlyList<string>>? verify = null, FixtureEnvironment? environment = null) => new() { Validator = validator ?? Validator, Host = host ?? Host(), Backups = new BackupService(Profile, false), VerifyInstallation = verify ?? InstallationVerifier.Verify, InstallationEnvironment = environment ?? new FixtureEnvironment(this) };

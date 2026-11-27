@@ -12,10 +12,19 @@ internal sealed record InstallationInventory(string DefaultRoot, IReadOnlyList<s
 internal interface IInstallationEnvironment
 {
     InstallationInventory Read(string? programGroup = null, bool desktopTask = false);
+    void ReconcileRuntimeProtocol(string root, PlacementSnapshot before, Action<string> log) { }
 }
 
 internal sealed class WindowsInstallationEnvironment : IInstallationEnvironment
 {
+    public void ReconcileRuntimeProtocol(string root, PlacementSnapshot before, Action<string> log)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Protocol registration repair requires Windows.");
+        var ownedRoots = before.OtherInstallations.Where(r => r.MainExecutable.Exists && r.Product.Exists &&
+            IdeEnvironmentScanner.ReadMetadata(r.Directory)?.ApplicationName == "antigravity-ide").Select(r => r.Directory).Append(root).ToArray();
+        RuntimeProtocolRepair.Reconcile(root, ownedRoots, log);
+    }
+
     public InstallationInventory Read(string? programGroup = null, bool desktopTask = false)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Installation placement verification requires Windows.");
@@ -160,7 +169,8 @@ internal sealed class InstallationPlacement(string selectedRoot, IInstallationEn
         return new(inventory, others.Select(ReadRoot).ToArray());
     }
 
-    internal PlacementVerification Verify(PlacementSnapshot before, string settingsPath, Version version, string evidencePath)
+    internal PlacementVerification Verify(PlacementSnapshot before, string settingsPath, Version version, string evidencePath,
+        Action? validateInstalledFilesAndProtocol = null)
     {
         InstallerSettings? settings = null;
         string? settingsError = null;
@@ -191,6 +201,15 @@ internal sealed class InstallationPlacement(string selectedRoot, IInstallationEn
             System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(r.Uninstaller), @"\Aunins[0-9]{3}\.exe\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
             Version.TryParse(r.Version, out var registered) && InstallerValidator.Normalize(registered) == version))
             throw new IOException("Current-user uninstall registration does not confirm the selected directory and version.");
+        if (validateInstalledFilesAndProtocol is not null)
+        {
+            var beforeProtocolRepair = after;
+            validateInstalledFilesAndProtocol();
+            after = environment.Read(settings.ProgramGroup, settings.DesktopTask);
+            File.WriteAllText(evidencePath, System.Text.Json.JsonSerializer.Serialize(new { Before = before, BeforeProtocolRepair = beforeProtocolRepair,
+                After = after, OtherInstallations = observations, InstallerSettings = settings, SettingsError = settingsError },
+                new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        }
         foreach (var entry in after.LaunchEntries)
         {
             var previous = before.Inventory.LaunchEntries.FirstOrDefault(e => e.Source.Equals(entry.Source, StringComparison.OrdinalIgnoreCase));

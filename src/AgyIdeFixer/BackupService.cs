@@ -133,13 +133,78 @@ internal sealed class BackupService(string? profileRoot = null, bool exportRegis
             File.WriteAllText(Path.Combine(root, "manifest.json"), JsonSerializer.Serialize(new
             {
                 InstallDir = normalizedInstallDir, SettingsPath = settingsPath, Installer = installer, Files = manifest,
-                Created = DateTimeOffset.Now, State = "backup-complete"
+                Created = DateTimeOffset.Now, State = "backup-complete", FormatVersion = 2, RecoveryMode = "full"
             }, new JsonSerializerOptions { WriteIndented = true }));
             backup.Log(string.Create(CultureInfo.InvariantCulture,
                 $"Full backup complete: {count:N0} / {totalFiles:N0} files ({ConsoleReporter.FormatBytes(completedBytes)}); location: {root}"));
             return backup;
         }
         catch (Exception ex) { backup.Log("Backup incomplete; installation was not started: " + ex.Message); throw; }
+    }
+
+    internal RecoveryBackup CreateRecords(string installDir, string settingsPath, ValidatedInstaller installer)
+    {
+        var normalized = WindowsInstallationDiscovery.NormalizeRoot(installDir);
+        var parent = normalized + ".agy-recovery";
+        PathSafety.NoReparseAncestors(parent);
+        var root = Path.Combine(parent, DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N"));
+        var profile = profileRoot ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        foreach (var source in new[] { normalized, Path.Combine(profile, "AppData", "Roaming", "Antigravity IDE"), Path.Combine(profile, ".antigravity-ide") }.Where(Directory.Exists))
+        {
+            if (PathSafety.Within(root, source)) throw new IOException("Recovery records cannot be inside a source directory.");
+            CheckLinksOnly(source, progressInterval ?? TimeSpan.FromSeconds(4));
+        }
+        var settingsBytes = 0L;
+        if (File.Exists(settingsPath)) { PathSafety.NoReparseAncestors(settingsPath); settingsBytes = new FileInfo(settingsPath).Length; }
+        var required = checked(new FileInfo(installer.PackagePath).Length + settingsBytes + 2L * 1024 * 1024 * 1024);
+        if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace < required)
+            throw new IOException("Insufficient disk space: installer, settings snapshot and 2 GiB working space are required.");
+        Directory.CreateDirectory(root);
+        var recovery = new RecoveryBackup(root);
+        recovery.Log("Full data backup SKIPPED. IDE, user data and extensions are not copied; a full restore is unavailable.");
+        var files = new List<object>();
+        try
+        {
+            if (File.Exists(settingsPath))
+            {
+                var hash = CopyVerified(settingsPath, Path.Combine(root, "settings-before.json"));
+                files.Add(new { Source = settingsPath, Backup = "settings-before.json", Sha256 = hash });
+            }
+            if (OperatingSystem.IsWindows() && exportRegistry)
+                recovery.Log($"Saved {ExportRegistry(root)} related HKCU registry snapshot(s).");
+            File.WriteAllText(Path.Combine(root, "manifest.json"), JsonSerializer.Serialize(new
+            {
+                InstallDir = normalized, SettingsPath = settingsPath, Installer = installer, Files = files,
+                Created = DateTimeOffset.Now, State = "recovery-ready", FormatVersion = 2, RecoveryMode = "records-only"
+            }, new JsonSerializerOptions { WriteIndented = true }));
+            recovery.Log($"Settings/registry snapshots and operation records ready at {root}; no full backup was created.");
+            return recovery;
+        }
+        catch (Exception ex) { recovery.Log("Recovery records incomplete; installation was not started: " + ex.Message); throw; }
+    }
+
+    private static void CheckLinksOnly(string source, TimeSpan interval)
+    {
+        PathSafety.NoReparseAncestors(source);
+        ConsoleReporter.WriteProgress($"Checking filesystem links (metadata only, no copying/hashing): {source}");
+        var stack = new Stack<DirectoryInfo>(); stack.Push(new DirectoryInfo(source));
+        var timer = Stopwatch.StartNew(); long entries = 0;
+        while (stack.TryPop(out var directory))
+        {
+            PathSafety.NoReparseAncestors(directory.FullName);
+            foreach (var entry in directory.EnumerateFileSystemInfos())
+            {
+                if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException($"Refusing operation through reparse point / symlink: {entry.FullName}");
+                if (entry is DirectoryInfo child) stack.Push(child);
+                entries++;
+                if (timer.Elapsed >= interval)
+                {
+                    ConsoleReporter.WriteProgress($"Filesystem link check: {entries:N0} entries checked (metadata only).");
+                    timer.Restart();
+                }
+            }
+        }
     }
 
     private static ScannedLocation ScanLocation(string rootDir, string name, TimeSpan progressInterval)

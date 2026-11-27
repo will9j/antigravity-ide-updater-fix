@@ -16,6 +16,10 @@ public static partial class Program
         public List<string> AdditionalRoots { get; } = [];
         public Func<InstallationInventory, InstallationInventory>? Transform { get; set; }
         public int Reads;
+        public int ProtocolRepairCalls;
+        public Action? OnProtocolRepair;
+        public void ReconcileRuntimeProtocol(string root, PlacementSnapshot before, Action<string> log)
+        { ProtocolRepairCalls++; OnProtocolRepair?.Invoke(); }
         public InstallationInventory Read(string? programGroup = null, bool desktopTask = false)
         {
             Reads++;
@@ -51,7 +55,7 @@ public static partial class Program
             var discovery = new WindowsInstallationDiscovery(() => [new(environment.DefaultRoot, "Fixture default registry"), new(f.Ide, "Fixture custom PATH")]);
             var ui = new ScriptedInteraction("2", "", "");
             var services = SelectionServices(f, discovery, ui, host, environment);
-            Assert(AgyIdeFixer.Program.Run(["--settings-path", f.Settings, "--temp-dir", f.Temp, "--launch", "--no-pause"], services) == 0, "Auto upgrade failed");
+            Assert(AgyIdeFixer.Program.Run(["--settings-path", f.Settings, "--temp-dir", f.Temp, "--launch", "--no-pause", "--backup"], services) == 0, "Auto upgrade failed");
             Assert(host.RunCalls == 1 && ui.Prompts.Any(p => p.StartsWith("Run update for", StringComparison.Ordinal)), "Healthy older version did not recommend update");
             Assert(host.LastStart!.ArgumentList.Contains("/DIR=" + f.Ide) && host.LastStart.ArgumentList.Contains("/CURRENTUSER"), "Custom target/current-user arguments missing");
             Assert(host.LaunchedRoot == f.Ide && IdeEnvironmentScanner.ReadMetadata(f.Ide)?.IdeVersion == "2.8.0", "Selected installation was not updated/launched");
@@ -210,7 +214,7 @@ public static partial class Program
         }
         File.WriteAllText(Path.Combine(testRoot, "placement-acceptance.json"), JsonSerializer.Serialize(new
         {
-            ToolVersion = "1.2.1", EvidenceType = "isolated-fixtures-and-real-process-argument-roundtrip",
+            ToolVersion = "1.2.2", EvidenceType = "isolated-fixtures-and-real-process-argument-roundtrip",
             ExpectedCase = new { SelectedItem = 2, SelectedBefore = "2.7.0", SelectedAfter = "2.8.0", UnselectedDefault = "2.8.0 unchanged" },
             AlternateDriveLetter = "temporary DOS device alias to isolated test artifacts; not a physical cross-volume official install",
             OfficialInstallerCrossMachineAcceptance = "NOT RUN: no isolated Windows VM/Sandbox is configured; requires real official installer before/after evidence",

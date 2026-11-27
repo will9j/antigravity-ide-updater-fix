@@ -5,13 +5,17 @@ namespace AgyIdeFixer;
 
 internal static class DirectInstallerRunner
 {
+    internal static bool NeedsInstall(DiagnosisReport report, CliOptions options) => !(options.Command == CliCommand.Update &&
+        report.Healthy && !report.LegacyUpdater && report.StagedUpdate.State == StagingState.None &&
+        report.Installers.Count > 0 && Version.TryParse(report.Metadata?.IdeVersion, out var current) &&
+        InstallerValidator.Normalize(current) == report.Installers[0].Version);
+
     internal static int Repair(DiagnosisReport report, CliOptions options, RepairServices services)
     {
         var root = WindowsInstallationDiscovery.NormalizeRoot(report.InstallDir!);
         if (report.Installers.Count == 0) throw new InvalidOperationException("No trusted official Antigravity IDE installer found; preserving _ and existing installation. Download the official installer from https://antigravity.google/download and pass it via --installer-path.");
         var installer = report.Installers[0];
-        if (options.Command == CliCommand.Update && report.Healthy && !report.LegacyUpdater && report.StagedUpdate.State == StagingState.None &&
-            Version.TryParse(report.Metadata?.IdeVersion, out var installedVersion) && InstallerValidator.Normalize(installedVersion) == installer.Version)
+        if (!NeedsInstall(report, options))
         {
             Console.WriteLine("Installed version is already healthy and up to date; skipping reinstall.");
             var preparation = SettingsPatcher.EnsureBackgroundUpdatesDisabled(report.SettingsPath, options.DryRun);
@@ -23,10 +27,12 @@ internal static class DirectInstallerRunner
         if (options.DryRun)
         {
             Console.WriteLine($"[Dry-Run] Selected destination: {root}; IDE {report.Metadata?.IdeVersion ?? "missing"} -> {installer.Version}.");
-            Console.WriteLine($"[Dry-Run] Would back up installation, user data, extensions, and registry, quarantine _, and run {installer.PackagePath} directly while preserving the official updater.");
+            Console.WriteLine($"[Dry-Run] Full backup: {(options.FullBackup is true ? "enabled" : options.FullBackup is false ? "skipped" : "ask before execution (default: skip)")}; settings/registry snapshots and operation records are retained.");
+            Console.WriteLine($"[Dry-Run] Would preserve _, and run {installer.PackagePath} directly while preserving the official updater.");
             Console.WriteLine($"[Dry-Run] /CURRENTUSER /DIR=\"{root}\" /SAVEINF=<recovery-dir>/installer-settings.inf /NORESTART; verify effective destination, other installations, registration, and core files before success.");
             return 0;
         }
+        var fullBackup = options.FullBackup ?? throw new ArgumentException("Choose --backup or --no-backup before installation.");
         PathSafety.NoReparseAncestors(root);
         PathSafety.NoReparseAncestors(report.SettingsPath);
         // Recheck source before taking any destructive action or stopping processes.
@@ -53,7 +59,7 @@ internal static class DirectInstallerRunner
             throw new IOException("Target IDE or setup processes are still running; aborting repair.");
         if (targets.Length > 0)
             ConsoleReporter.WriteProgress("All target processes have exited.");
-        var backup = services.Backups.Create(root, report.SettingsPath, installer);
+        var backup = fullBackup ? services.Backups.Create(root, report.SettingsPath, installer) : services.Backups.CreateRecords(root, report.SettingsPath, installer);
         try
         {
             File.WriteAllText(Path.Combine(backup.Root, "placement-before.json"), JsonSerializer.Serialize(before, new JsonSerializerOptions { WriteIndented = true }));
@@ -70,7 +76,8 @@ internal static class DirectInstallerRunner
             {
                 PathSafety.NoReparseAncestors(stage);
                 Directory.Move(stage, Path.Combine(backup.Root, "quarantined-staging"));
-                backup.Log("Original _ moved to quarantined-staging; a full copy is also retained under installation/_.");
+                backup.Log(fullBackup ? "Original _ moved to quarantined-staging; a full copy is also retained under installation/_." :
+                    "Original _ preserved in quarantined-staging by move; no duplicate staging copy was created.");
             }
             var installerSettings = Path.Combine(backup.Root, "installer-settings.inf");
             // Windows INI APIs preserve Unicode when the destination already has a UTF-16 BOM.
@@ -81,6 +88,7 @@ internal static class DirectInstallerRunner
             File.WriteAllText(Path.Combine(backup.Root, "operation.json"), JsonSerializer.Serialize(new
             {
                 State = "installer-running", Target = root, BeforeVersion = report.Metadata?.IdeVersion, Installer = verifiedCopy,
+                RecoveryMode = fullBackup ? "full" : "records-only",
                 Arguments = start.ArgumentList.ToArray(), SettingsFile = "installer-settings.inf"
             }, new JsonSerializerOptions { WriteIndented = true }));
             var exit = services.Host.RunInstaller(start, services.InstallerTimeout,
@@ -88,26 +96,32 @@ internal static class DirectInstallerRunner
             if (exit.TimedOut) throw new IOException("Official installer exceeded the 10-minute timeout and was terminated; all backups are preserved and no rollback is claimed.");
             if (exit.ExitCode == 3010) { backup.Log("Official installer requested a reboot (exit code 3010); IDE was not launched and repair is not marked complete. Reboot and re-run status."); return 3010; }
             if (exit.ExitCode != 0) throw new IOException($"Official installer failed with exit code {exit.ExitCode}; inspect installer.log.");
+            Version? actualVersion = null;
             backup.Log("Verifying saved installer destination, other installations, current-user registration, and launch entries...");
-            var verification = placement.Verify(before, installerSettings, installer.Version, Path.Combine(backup.Root, "placement-after.json"));
+            var verification = placement.Verify(before, installerSettings, installer.Version, Path.Combine(backup.Root, "placement-after.json"),
+                () =>
+                {
+                    backup.Log("Official installer finished with exit code 0; verifying installed files and product.json checksums...");
+                    var issues = services.VerifyInstallation(root);
+                    if (issues.Count != 0) throw new IOException("Post-install verification failed: " + string.Join("; ", issues));
+                    if (!Version.TryParse(IdeEnvironmentScanner.ReadMetadata(root)?.IdeVersion, out actualVersion) || InstallerValidator.Normalize(actualVersion) != installer.Version)
+                        throw new IOException("Installed IDE version does not match the verified installer.");
+                    if (IdeEnvironmentScanner.IsLegacyUpdater(root)) throw new IOException("Legacy updater shim is still present after installation.");
+                    services.InstallationEnvironment.ReconcileRuntimeProtocol(root, before, backup.Log);
+                });
             backup.Log($"Placement verified: {verification.EffectiveRoot}; no additional or changed unselected installation detected.");
-            backup.Log("Official installer finished with exit code 0; verifying installed files and product.json checksums...");
-            var issues = services.VerifyInstallation(root);
-            if (issues.Count != 0) throw new IOException("Post-install verification failed: " + string.Join("; ", issues));
-            if (!Version.TryParse(IdeEnvironmentScanner.ReadMetadata(root)?.IdeVersion, out var actualVersion) || InstallerValidator.Normalize(actualVersion) != installer.Version)
-                throw new IOException("Installed IDE version does not match the verified installer.");
-            if (IdeEnvironmentScanner.IsLegacyUpdater(root)) throw new IOException("Legacy updater shim is still present after installation.");
             var settings = SettingsPatcher.EnsureBackgroundUpdatesDisabled(report.SettingsPath, false);
             ConsoleReporter.WriteStepResult(settings);
             if (!settings.Success) throw new IOException("Installation completed, but updating settings failed: " + settings.Message);
             if (options.LaunchAfter) services.Host.LaunchIde(root);
             File.WriteAllText(Path.Combine(backup.Root, "operation.json"), JsonSerializer.Serialize(new
             {
-                State = "verified", Target = root, Version = actualVersion.ToString(), Backup = backup.Root,
-                BeforeVersion = report.Metadata?.IdeVersion, Placement = verification,
+                State = "verified", Target = root, Version = actualVersion!.ToString(), Backup = backup.Root,
+                BeforeVersion = report.Metadata?.IdeVersion, Placement = verification, RecoveryMode = fullBackup ? "full" : "records-only",
                 LaunchedFrom = options.LaunchAfter ? Path.Combine(root, IdeEnvironmentScanner.MainExeName) : null
             }, new JsonSerializerOptions { WriteIndented = true }));
-            backup.Log("Official installation, core verification, and requested configuration/launch steps completed. Backups are retained.");
+            backup.Log("Official installation, core verification, and requested configuration/launch steps completed. Recovery data is retained.");
+            if (!fullBackup) Console.WriteLine($"Full backup was skipped. Operation records retained at {backup.Root}; manage successful records with cleanup-backups --ide-dir \"{root}\".");
             return 0;
         }
         catch (Exception ex)

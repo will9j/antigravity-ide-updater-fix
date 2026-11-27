@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 namespace AgyIdeFixer;
 
 internal sealed record BackupEntry(string Id, string Directory, DateTimeOffset? Created, long Bytes,
-    string State, string? ProtectedReason)
+    string State, string? ProtectedReason, string Kind = "full backup")
 {
     internal bool CanDelete => ProtectedReason is null;
 }
@@ -84,6 +84,7 @@ internal static class BackupManager
         DateTimeOffset? created = null;
         long bytes = 0;
         var state = "unrecognized";
+        var kind = "unrecognized";
         try
         {
             ValidateBoundary(installDir, directory);
@@ -92,7 +93,11 @@ internal static class BackupManager
             using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "manifest.json")));
             var record = manifest.RootElement;
             if (!PathSafety.Same(RequiredString(record, "InstallDir"), installDir)) throw new IOException("Manifest belongs to a different installation.");
-            if (RequiredString(record, "State") != "backup-complete") throw new IOException("Backup is incomplete.");
+            var mode = record.TryGetProperty("RecoveryMode", out var modeValue) ? modeValue.GetString() : "full";
+            var ready = RequiredString(record, "State");
+            if (mode == "full" && ready == "backup-complete") kind = "full backup";
+            else if (mode == "records-only" && ready == "recovery-ready" && record.GetProperty("FormatVersion").GetInt32() == 2) kind = "operation records (no full backup)";
+            else throw new IOException("Recovery data is incomplete or its mode is unrecognized.");
             created = record.GetProperty("Created").GetDateTimeOffset();
             foreach (var file in record.GetProperty("Files").EnumerateArray())
             {
@@ -107,16 +112,18 @@ internal static class BackupManager
             using var operation = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "operation.json")));
             state = RequiredString(operation.RootElement, "State");
             if (state != "verified") throw new IOException("Repair did not finish with a verified result (including pending reboot).");
+            var operationMode = operation.RootElement.TryGetProperty("RecoveryMode", out var operationModeValue) ? operationModeValue.GetString() : "full";
+            if (operationMode != mode) throw new IOException("Recovery mode does not match the operation metadata.");
             if (!PathSafety.Same(RequiredString(operation.RootElement, "Target"), installDir) ||
                 !PathSafety.Same(RequiredString(operation.RootElement, "Backup"), directory))
                 throw new IOException("Operation metadata does not match this installation and backup.");
             if (processes.Any(p => p.ExecutablePath is string path && (PathSafety.Same(path, directory) || PathSafety.Within(path, directory))))
                 throw new IOException("A process is running from this backup.");
-            return new(id, directory, created, bytes, state, null);
+            return new(id, directory, created, bytes, state, null, kind);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or
             ArgumentException or InvalidOperationException or KeyNotFoundException or FormatException or OverflowException)
-        { return new(id, directory, created, bytes, state, ex.Message); }
+        { return new(id, directory, created, bytes, state, ex.Message, kind); }
     }
 
     private static string RequiredString(JsonElement element, string name)
@@ -166,11 +173,11 @@ internal static class BackupManager
 
     private static void Print(IReadOnlyList<BackupEntry> entries, string root)
     {
-        Console.WriteLine($"Recovery backups for {root}: {entries.Count}");
+        Console.WriteLine($"Recovery backups and operation records for {root}: {entries.Count}");
         for (var i = 0; i < entries.Count; i++)
         {
             var entry = entries[i];
-            Console.WriteLine($"  {i + 1}. {entry.Id} | {entry.Created?.ToString("O", CultureInfo.InvariantCulture) ?? "unknown time"} | {ConsoleReporter.FormatBytes(entry.Bytes)} | {entry.State}");
+            Console.WriteLine($"  {i + 1}. {entry.Id} | {entry.Created?.ToString("O", CultureInfo.InvariantCulture) ?? "unknown time"} | {ConsoleReporter.FormatBytes(entry.Bytes)} | {entry.State} | {entry.Kind}");
             Console.WriteLine($"     {entry.Directory}");
             Console.WriteLine(entry.CanDelete ? "     Eligible for confirmed permanent deletion." : $"     PROTECTED: {entry.ProtectedReason}");
         }

@@ -14,7 +14,7 @@ This tool strictly targets Antigravity IDE installations where `applicationName=
 
 ```powershell
 .\dist\antigravity-ide-updater-fix.exe status --no-pause
-.\dist\antigravity-ide-updater-fix.exe repair --installer-path 'C:\path\AntigravitySetup-stable-COMMIT.exe' --yes --no-pause
+.\dist\antigravity-ide-updater-fix.exe repair --installer-path 'C:\path\AntigravitySetup-stable-COMMIT.exe' --no-backup --yes --no-pause
 .\dist\antigravity-ide-updater-fix.exe prepare --yes --no-pause
 .\dist\antigravity-ide-updater-fix.exe repair --ide-dir 'D:\Apps\AntigravityIDE' --installer-path 'C:\path\AntigravitySetup-stable-COMMIT.exe'
 ```
@@ -35,11 +35,15 @@ Success requires all of the following: the saved `[Setup] Dir` matches the selec
 
 The recovery folder includes `installer-settings.inf`, `placement-before.json`, and `placement-after.json`; `operation.json` records the selected path, source/target versions, arguments, and successful placement checks. Missing destination evidence or any mismatch returns failure, retains recovery data, and prevents launch and success-only cleanup. These runtime records contain real local paths and must stay local. This is verification of known/default/discovered locations, not a machine-wide filesystem write sandbox; unexpected installer side effects are reported and are not automatically rolled back.
 
+The IDE can register its `antigravity-ide:` URL handler at runtime, leaving an older installation's command after setup. After destination, registration, version, and core checks pass, repair relocates an existing current-user handler only when it has recognized IDE arguments and points to a known IDE installation. It preserves arguments and the original registry snapshot, records the before/after entries, and rechecks all launch entries before success. Unknown handlers remain unchanged and fail verification.
+
 When `--installer-path` is omitted, `repair` and `update` only scan `%TEMP%\antigravity-stable-user-x64\AntigravitySetup-stable-*.exe`. Every candidate installer must pass Windows Authenticode verification, exact `Google LLC` publisher verification, `Antigravity IDE Setup` product metadata verification, and version checks. Candidates are selected by version (not modification time), downgrades are refused, and there is no flag to skip signature verification. The installer stub itself may be an x86 Inno Setup binary (which does not reflect the IDE's architecture); this tool targets Windows x64, `stable`, user-level installations.
 
-Before running the installer, the tool performs a file-by-file SHA-256 verified backup of the installation directory, `%USERPROFILE%\AppData\Roaming\Antigravity IDE`, `%USERPROFILE%\.antigravity-ide`, the explicit `settings.json` (if outside those directories), and related `HKCU` registry keys. Backups are stored outside the installation directory at `<install-dir>.agy-recovery\<timestamp>-<id>` (kept as `.agy-recovery` for backward compatibility) and are never auto-deleted. Sufficient free disk space is required for the full backup plus 2 GiB of installer working space. Execution aborts immediately if any filesystem reparse point/symlink is encountered or if backup fails.
+In **v1.2.2**, full backup is optional. When installation is needed, interactive runs ask `Create a full recovery backup? [y/N]`; Enter skips it. Use `--backup` to explicitly copy the installation directory, `%USERPROFILE%\AppData\Roaming\Antigravity IDE`, `%USERPROFILE%\.antigravity-ide`, any external settings file, and related registry keys, with file-by-file SHA-256 verification. `--no-backup` skips those directory copies and bulk backup hashes. `--yes` does not choose this policy: unattended installation requires one of the two mutually exclusive flags. Same-version updates that skip reinstall do not ask. Preview never prompts or writes files.
 
-After backup completes, any existing `_` staging folder is moved into the backup's `quarantined-staging` directory (with a full copy also retained under `installation\_`). The official installer is then executed directly with `/NORESTART` and `/NOCLOSEAPPLICATIONS` (without `/update=`), preserving existing installation tasks while only suppressing auto-launch (`/MERGETASKS=!runcode`). If the installer exceeds the 10-minute timeout, only identifiable installer processes started by this tool are terminated, while all logs and backups are preserved. On failure, the tool does not claim automatic rollback and will not proceed to patch settings or launch the IDE.
+Both modes keep recovery data outside the installation at `<install-dir>.agy-recovery\<timestamp>-<id>`. Skipping full backup retains a small settings snapshot, related registry exports, the verified installer copy, operation logs, and placement evidence. It does not provide a full restore of the old IDE/profile/extensions. Metadata-only filesystem-link checks remain mandatory. Working space is the installer plus settings snapshot plus 2 GiB; full mode additionally requires space for all copied data. A requested full backup failure stops installation and never falls back to skipping it.
+
+Any existing `_` staging folder is moved into `quarantined-staging`. Full mode also retains its verified copy under `installation\_`; records-only mode preserves the original by move without making a duplicate. The official installer is then executed directly with `/NORESTART` and `/NOCLOSEAPPLICATIONS` (without `/update=`), preserving existing installation tasks while only suppressing auto-launch (`/MERGETASKS=!runcode`). If the installer exceeds the 10-minute timeout, only identifiable installer processes started by this tool are terminated, while all recovery data is preserved. On failure, the tool does not claim automatic rollback and will not proceed to patch settings or launch the IDE.
 
 After a successful installation, the tool verifies the x64 main executable, product version, required assets, and all core file checksums listed in `product.json`, then sets `"update.enableWindowsBackgroundUpdates": false`. This disables Windows staged background updates while keeping normal update checks and notifications active. Other unrelated update issues may still occur.
 
@@ -48,13 +52,13 @@ After a successful installation, the tool verifies the x64 main executable, prod
 | *(no command)* | Diagnose and recommend `repair`, an available newer `update`, or settings-only `prepare` |
 | `status` | Read-only diagnosis; exit `0` = healthy & protected, `2` = repair or setup needed, `1` = diagnosis error |
 | `prepare` | Patch background-update setting only, preserving JSONC comments and other preferences |
-| `repair` | Verify signature, back up, quarantine `_`, run official installer, verify, and configure |
+| `repair` | Verify signature, choose optional full backup, preserve `_`, run official installer, verify, and configure |
 | `update` | Same as `repair`; skips reinstall if already healthy on the same version |
 | `restore` | Restore only the setting changed by this tool and any recognized v1.0 legacy updater backup |
 | `backups` | List recovery backups, sizes, outcomes, and cleanup eligibility; no changes |
 | `cleanup-backups` | Permanently delete explicitly selected successful recovery backups |
 
-Options: `--ide-dir`, `--settings-path`, `--temp-dir`, `--installer-path`, `--backup-id` (cleanup only), `--dry-run`, `--kill-ide`, `--launch`, `-y` / `--yes`, `--no-pause`, `--help`, `--version`.
+Options: `--ide-dir`, `--settings-path`, `--temp-dir`, `--installer-path`, `--backup`, `--no-backup`, `--backup-id` (cleanup only), `--dry-run`, `--kill-ide`, `--launch`, `-y` / `--yes`, `--no-pause`, `--help`, `--version`.
 
 `--dry-run` creates no backups, moves no files, terminates no processes, and runs no installer. `--yes` does not grant permission to force-kill processes; pass `--kill-ide` explicitly to allow terminating verified target IDE/setup processes. Failures (including optional `--launch` failures) return exit code `1`; if the official installer requests a reboot, the tool returns exit code `3010` and does not auto-reboot.
 
@@ -66,7 +70,9 @@ Inside each full recovery backup folder, `manifest.json` records original paths 
 
 ### Confirmed backup cleanup
 
-After a successful repair, interactive runs list backups and let you select numbers (comma separated). Enter keeps everything; deleting requires typing `DELETE` after the exact paths and sizes are shown. Deletion is permanent and releases disk space. Runs using `--yes` or redirected input retain backups and print the cleanup command. Cleanup failures are reported separately and do not change a successful repair result.
+After a successful repair with full backup, interactive runs list backups and let you select numbers (comma separated). Enter keeps everything; deleting requires typing `DELETE` after the exact paths and sizes are shown. Deletion is permanent and releases disk space. Runs using `--yes` or redirected input retain backups and print the cleanup command. Cleanup failures are reported separately and do not change a successful repair result.
+
+Records-only runs print their recovery location without an extra full-backup deletion prompt. `backups` labels full backups separately from `operation records (no full backup)`; both successful types can be explicitly cleaned. Manifest format 2 records the mode as `full` / `records-only`, with states `backup-complete` / `recovery-ready`; older full-backup manifests remain supported. Failed or incomplete records remain protected. Existing manually named directories are not automatically deleted.
 
 ```powershell
 .\dist\antigravity-ide-updater-fix.exe backups --ide-dir 'D:\Apps\AntigravityIDE'

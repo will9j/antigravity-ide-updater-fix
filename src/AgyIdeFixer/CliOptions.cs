@@ -3,7 +3,7 @@ namespace AgyIdeFixer;
 public sealed record CliOptions(CliCommand Command = CliCommand.Auto, string? IdeDir = null,
     string? SettingsPath = null, string? TempDir = null, string? InstallerPath = null,
     bool Yes = false, bool DryRun = false, bool LaunchAfter = false, bool NoPause = false, bool KillIde = false,
-    string? BackupId = null)
+    string? BackupId = null, bool? FullBackup = null)
 {
     public static bool TryParse(string[] args, out CliOptions options, out string? error)
     {
@@ -36,6 +36,11 @@ public sealed record CliOptions(CliCommand Command = CliCommand.Auto, string? Id
                 case "--launch": options = options with { LaunchAfter = true }; continue;
                 case "--no-pause": options = options with { NoPause = true }; continue;
                 case "--kill-ide": options = options with { KillIde = true }; continue;
+                case "--backup": case "--no-backup":
+                    var fullBackup = lower == "--backup";
+                    if (options.FullBackup.HasValue && options.FullBackup.Value != fullBackup)
+                    { error = "--backup and --no-backup cannot be combined."; return false; }
+                    options = options with { FullBackup = fullBackup }; continue;
             }
             var equal = arg.IndexOf('=');
             var flag = (equal < 0 ? arg : arg[..equal]).ToLowerInvariant();
@@ -57,6 +62,8 @@ public sealed record CliOptions(CliCommand Command = CliCommand.Auto, string? Id
         }
         if (options.InstallerPath is not null && options.Command is not (CliCommand.Auto or CliCommand.Status or CliCommand.Repair or CliCommand.Update))
         { error = "--installer-path is only valid for diagnosis, repair, or update."; return false; }
+        if (options.FullBackup.HasValue && options.Command is not (CliCommand.Auto or CliCommand.Repair or CliCommand.Update))
+        { error = "--backup and --no-backup are only valid for automatic diagnosis, repair, or update."; return false; }
         if (options.BackupId is not null && (options.Command != CliCommand.CleanupBackups || !BackupManager.IsBackupId(options.BackupId)))
         { error = "--backup-id requires cleanup-backups and an exact backup folder identifier (no paths)."; return false; }
         if (options.Command is CliCommand.Backups or CliCommand.CleanupBackups &&
