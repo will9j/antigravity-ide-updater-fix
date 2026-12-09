@@ -111,21 +111,58 @@ internal static class ProcessDiscovery
 
 internal sealed class WindowsRepairHost : IRepairHost
 {
+    internal static readonly TimeSpan DefaultGracePeriod = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan DefaultKillTimeout = TimeSpan.FromSeconds(5);
+
     public IReadOnlyList<ProcessMatch> GetProcesses() => ProcessDiscovery.Snapshot();
-    public void StopProcesses(IReadOnlyList<ProcessMatch> processes, bool force)
+    public void StopProcesses(IReadOnlyList<ProcessMatch> processes, bool force, Func<IReadOnlyList<ProcessMatch>, bool>? confirmForceKill = null) =>
+        StopProcessesCore(processes, force, DefaultGracePeriod, DefaultKillTimeout, confirmForceKill);
+
+    internal void StopProcessesCore(IReadOnlyList<ProcessMatch> processes, bool force, TimeSpan gracePeriod, TimeSpan killTimeout,
+        Func<IReadOnlyList<ProcessMatch>, bool>? confirmForceKill = null)
     {
-        foreach (var match in processes)
+        if (processes.Count == 0) return;
+        // Order oldest-first so main window / root processes are closed and terminated before child processes.
+        var ordered = processes.DistinctBy(p => p.Pid).OrderBy(p => p.StartTimeUtc).ToArray();
+        foreach (var match in ordered)
         {
             using var process = FindSameProcess(match);
             process?.CloseMainWindow();
         }
-        foreach (var match in processes.OrderByDescending(p => p.StartTimeUtc))
+        var graceWatch = Stopwatch.StartNew();
+        foreach (var match in ordered)
         {
             using var process = FindSameProcess(match);
-            if (process is null || process.WaitForExit(3000)) continue;
-            if (!force) throw new IOException($"Process {match.Pid} did not exit gracefully; close it first or pass --kill-ide.");
-            process.Kill(entireProcessTree: false);
-            if (!process.WaitForExit(5000)) throw new IOException($"Process {match.Pid} failed to terminate.");
+            if (process is null) continue;
+            var remainingMs = Math.Max(0, (int)Math.Ceiling((gracePeriod - graceWatch.Elapsed).TotalMilliseconds));
+            process.WaitForExit(remainingMs);
+        }
+        var survivors = new List<ProcessMatch>();
+        foreach (var match in ordered)
+        {
+            using var process = FindSameProcess(match);
+            if (process is not null && !process.WaitForExit(0)) survivors.Add(match);
+        }
+        if (survivors.Count == 0) return;
+        if (!force && confirmForceKill?.Invoke(survivors) != true)
+            throw new IOException($"Process {survivors[0].Pid} did not exit gracefully; close it first or pass --kill-ide.");
+        foreach (var match in survivors)
+        {
+            using var process = FindSameProcess(match);
+            if (process is null) continue;
+            try { process.Kill(entireProcessTree: false); }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                if (!process.HasExited) throw;
+            }
+        }
+        var killWatch = Stopwatch.StartNew();
+        foreach (var match in survivors)
+        {
+            using var process = FindSameProcess(match);
+            if (process is null) continue;
+            var remainingMs = Math.Max(0, (int)Math.Ceiling((killTimeout - killWatch.Elapsed).TotalMilliseconds));
+            if (!process.WaitForExit(remainingMs)) throw new IOException($"Process {match.Pid} failed to terminate.");
         }
     }
     private static Process? FindSameProcess(ProcessMatch match)

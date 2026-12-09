@@ -60,7 +60,7 @@ After a successful installation, the tool verifies the x64 main executable, prod
 
 Options: `--ide-dir`, `--settings-path`, `--temp-dir`, `--installer-path`, `--backup`, `--no-backup`, `--backup-id` (cleanup only), `--dry-run`, `--kill-ide`, `--launch`, `-y` / `--yes`, `--no-pause`, `--help`, `--version`.
 
-`--dry-run` creates no backups, moves no files, terminates no processes, and runs no installer. `--yes` does not grant permission to force-kill processes; pass `--kill-ide` explicitly to allow terminating verified target IDE/setup processes. Failures (including optional `--launch` failures) return exit code `1`; if the official installer requests a reboot, the tool returns exit code `3010` and does not auto-reboot.
+`--dry-run` creates no backups, moves no files, terminates no processes, and runs no installer. In **v1.2.3**, target IDE and setup processes share a single 5-second graceful shutdown window (`CloseMainWindow`, oldest-first) instead of waiting per process. If any target process remains after that window, interactive runs without `--kill-ide` warn about potential unsaved changes and ask `Force-close remaining target process(es)? [y/N]` (Enter/default cancels safely before creating backups or starting setup). `--yes` does not grant permission to force-kill processes; unattended runs must pass `--kill-ide` explicitly to allow terminating verified target IDE/setup processes after the grace period. Failures (including optional `--launch` failures) return exit code `1`; if the official installer requests a reboot, the tool returns exit code `3010` and does not auto-reboot.
 
 ## Settings Backup and Manual Recovery
 

@@ -19,9 +19,9 @@ public static partial class Program
         Directory.CreateDirectory(testRoot);
         Test("Published EXE version and help", () =>
         {
-            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.2.2"), version.Output);
+            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.2.3"), version.Output);
             var help = Cli("--help");
-            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.2.2") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
+            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.2.3") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
             Assert(!help.Output.Any(c => c >= 0x4E00 && c <= 0x9FFF), "CLI help must be in English");
         });
         Test("Published EXE starts without shared runtime lookup", () =>
@@ -33,7 +33,7 @@ public static partial class Program
             using var process = Process.Start(info)!;
             var output = process.StandardOutput.ReadToEndAsync(); var errors = process.StandardError.ReadToEndAsync();
             Assert(process.WaitForExit(30000), "Self-contained startup timeout"); Task.WaitAll(output, errors);
-            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.2.2"), errors.Result);
+            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.2.3"), errors.Result);
         });
         Test("Reject legacy updater and gc switches", () =>
         {
@@ -364,6 +364,108 @@ public static partial class Program
             var exit = new WindowsRepairHost().RunInstallerCore(info, TimeSpan.FromSeconds(20), TimeSpan.FromMilliseconds(150), _ => heartbeats++);
             Assert(!exit.TimedOut && exit.ExitCode == 0 && heartbeats >= 1, $"Expected >=1 heartbeat, got {heartbeats}");
         });
+        Test("Real multi-process shared grace period is bounded", () =>
+        {
+            var children = new List<Process>();
+            try
+            {
+                var matches = new List<ProcessMatch>();
+                for (var i = 0; i < 5; i++)
+                {
+                    var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "ping.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+                    info.ArgumentList.Add("127.0.0.1"); info.ArgumentList.Add("-n"); info.ArgumentList.Add("60");
+                    var proc = Process.Start(info)!;
+                    children.Add(proc);
+                    matches.Add(new(proc.Id, 0, proc.MainModule?.FileName, proc.StartTime.ToUniversalTime()));
+                }
+                var timer = Stopwatch.StartNew();
+                new WindowsRepairHost().StopProcessesCore(matches, true, TimeSpan.FromMilliseconds(400), TimeSpan.FromSeconds(5));
+                Assert(timer.Elapsed < TimeSpan.FromSeconds(3), $"Expected shared grace window < 3s, took {timer.Elapsed}");
+                Assert(children.All(p => p.HasExited), "Not all multi-process targets exited");
+            }
+            finally
+            {
+                foreach (var proc in children)
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); proc.WaitForExit(1000); } catch { }
+                    proc.Dispose();
+                }
+            }
+        });
+        Test("Real multi-process interactive callback decline vs accept", () =>
+        {
+            var children = new List<Process>();
+            try
+            {
+                var matches = new List<ProcessMatch>();
+                for (var i = 0; i < 3; i++)
+                {
+                    var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "ping.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+                    info.ArgumentList.Add("127.0.0.1"); info.ArgumentList.Add("-n"); info.ArgumentList.Add("60");
+                    var proc = Process.Start(info)!;
+                    children.Add(proc);
+                    matches.Add(new(proc.Id, 0, proc.MainModule?.FileName, proc.StartTime.ToUniversalTime()));
+                }
+                var seenDecline = 0;
+                Throws(() => new WindowsRepairHost().StopProcessesCore(matches, false, TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(5),
+                    remaining => { seenDecline = remaining.Count; return false; }));
+                Assert(seenDecline == 3 && children.All(p => !p.HasExited), "Declining force-close still killed processes");
+                var seenAccept = 0;
+                new WindowsRepairHost().StopProcessesCore(matches, false, TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(5),
+                    remaining => { seenAccept = remaining.Count; return true; });
+                Assert(seenAccept == 3 && children.All(p => p.HasExited), "Accepting force-close left processes running");
+            }
+            finally
+            {
+                foreach (var proc in children)
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); proc.WaitForExit(1000); } catch { }
+                    proc.Dispose();
+                }
+            }
+        });
+        Test("Interactive force-close prompt handles decline, re-prompt accept, unattended refusal, and graceful exit", () =>
+        {
+            ProcessMatch[] TargetMatches(Fixture f) =>
+            [
+                new(501, 1, Path.Combine(f.Ide, IdeEnvironmentScanner.MainExeName), DateTime.UtcNow.AddMinutes(-5)),
+                new(502, 501, Path.Combine(f.Ide, "child.exe"), DateTime.UtcNow.AddMinutes(-4))
+            ];
+
+            // (a) Interactive decline (default Enter / n) cancels safely before backup or setup
+            var fDecline = Fixture.Create(testRoot); fDecline.AddInstaller();
+            var hDecline = fDecline.Host(); hDecline.LingeringProcesses = true; hDecline.Processes = TargetMatches(fDecline);
+            var uiDecline = new ScriptedInteraction("", "");
+            var argsDecline = fDecline.Args("repair").Where(a => a != "--yes" && a != "--backup").Concat(["--no-backup"]).ToArray();
+            Assert(AgyIdeFixer.Program.Run(argsDecline, SelectionServices(fDecline, new WindowsInstallationDiscovery(() => []), uiDecline, hDecline)) == 1, "Declining force-close did not abort");
+            Assert(hDecline.ConfirmPrompts == 1 && hDecline.RunCalls == 0 && !Directory.Exists(fDecline.Ide + ".agy-recovery"), "Declining force-close mutated files or ran setup");
+            Assert(uiDecline.Prompts.Any(p => p.Contains("Force-close remaining target process(es)? [y/N]")), "Missing force-close prompt");
+
+            // (b) Interactive invalid input re-prompts then 'y' accepts and finishes repair
+            var fAccept = Fixture.Create(testRoot); fAccept.AddInstaller();
+            var hAccept = fAccept.Host(); hAccept.LingeringProcesses = true; hAccept.Processes = TargetMatches(fAccept);
+            var uiAccept = new ScriptedInteraction("", "", "maybe", "y");
+            var argsAccept = fAccept.Args("repair").Where(a => a != "--yes" && a != "--backup").ToArray();
+            Assert(AgyIdeFixer.Program.Run(argsAccept, SelectionServices(fAccept, new WindowsInstallationDiscovery(() => []), uiAccept, hAccept)) == 0, "Accepting force-close failed");
+            Assert(hAccept.ConfirmPrompts == 1 && hAccept.RunCalls == 1 && hAccept.Processes.Count == 0, "Force-close accept did not complete repair");
+            Assert(uiAccept.Prompts.Count(p => p.Contains("Force-close remaining target process(es)? [y/N]")) == 2, "Invalid input did not re-prompt");
+
+            // (c) Unattended --yes without --kill-ide refuses lingering processes without prompting
+            var fYes = Fixture.Create(testRoot); fYes.AddInstaller();
+            var hYes = fYes.Host(); hYes.LingeringProcesses = true; hYes.Processes = TargetMatches(fYes);
+            var uiYes = new ScriptedInteraction();
+            var argsYes = fYes.Args("repair").Where(a => a != "--backup").Concat(["--no-backup"]).ToArray();
+            Assert(AgyIdeFixer.Program.Run(argsYes, SelectionServices(fYes, new WindowsInstallationDiscovery(() => []), uiYes, hYes)) == 1, "Unattended --yes bypassed --kill-ide");
+            Assert(hYes.ConfirmPrompts == 0 && uiYes.Prompts.Count == 0 && hYes.RunCalls == 0 && !Directory.Exists(fYes.Ide + ".agy-recovery"), "Unattended refusal prompted or mutated");
+
+            // (d) Graceful exit within grace window does not show force-close prompt
+            var fGraceful = Fixture.Create(testRoot); fGraceful.AddInstaller();
+            var hGraceful = fGraceful.Host(); hGraceful.GracefulExitProcesses = true; hGraceful.Processes = TargetMatches(fGraceful);
+            var uiGraceful = new ScriptedInteraction("", "");
+            var argsGraceful = fGraceful.Args("repair").Where(a => a != "--yes" && a != "--backup").ToArray();
+            Assert(AgyIdeFixer.Program.Run(argsGraceful, SelectionServices(fGraceful, new WindowsInstallationDiscovery(() => []), uiGraceful, hGraceful)) == 0, "Graceful exit repair failed");
+            Assert(hGraceful.ConfirmPrompts == 0 && !uiGraceful.Prompts.Any(p => p.Contains("Force-close")) && hGraceful.RunCalls == 1, "Graceful exit prompted force-close");
+        });
         Test("Published EXE and embedded PDB do not leak local build paths", () =>
         {
             var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..")).TrimEnd('\\', '/');
@@ -469,17 +571,32 @@ public static partial class Program
     }
     private sealed class FakeHost(Fixture fixture) : IRepairHost
     {
-        public int RunCalls, StopCalls, LaunchCalls, SnapshotCalls;
+        public int RunCalls, StopCalls, LaunchCalls, SnapshotCalls, ConfirmPrompts;
         public ProcessStartInfo? LastStart;
         public InstallerExit Exit = new(0);
         public Action? AfterInstall;
         public Action<int>? OnSnapshot;
         public IReadOnlyList<ProcessMatch> Processes = [];
-        public bool LaunchFails, SimulateHeartbeat;
+        public bool LaunchFails, SimulateHeartbeat, LingeringProcesses, GracefulExitProcesses;
         public bool SkipInstall;
         public string? InstallRootOverride, SavedDirectoryOverride, LaunchedRoot;
         public IReadOnlyList<ProcessMatch> GetProcesses() { OnSnapshot?.Invoke(++SnapshotCalls); return Processes; }
-        public void StopProcesses(IReadOnlyList<ProcessMatch> list, bool force) { StopCalls++; Assert(list.Count == 0, "Unexpected target in test"); }
+        public void StopProcesses(IReadOnlyList<ProcessMatch> list, bool force, Func<IReadOnlyList<ProcessMatch>, bool>? confirmForceKill = null)
+        {
+            StopCalls++;
+            if (GracefulExitProcesses) { Processes = []; return; }
+            if (LingeringProcesses)
+            {
+                if (force) { Processes = []; return; }
+                if (confirmForceKill is not null)
+                {
+                    ConfirmPrompts++;
+                    if (confirmForceKill(list)) { Processes = []; return; }
+                }
+                throw new IOException($"Process {list[0].Pid} did not exit gracefully; close it first or pass --kill-ide.");
+            }
+            Assert(list.Count == 0, "Unexpected target in test");
+        }
         public InstallerExit RunInstaller(ProcessStartInfo info, TimeSpan timeout, Action<TimeSpan>? onHeartbeat = null)
         {
             RunCalls++; LastStart = info; if (SimulateHeartbeat) onHeartbeat?.Invoke(TimeSpan.FromSeconds(20));

@@ -53,7 +53,10 @@ internal static class DirectInstallerRunner
         var targets = ProcessDiscovery.MatchIde(processes, root).Concat(ProcessDiscovery.MatchSetups(processes, root, [installer.PackagePath])).DistinctBy(x => x.Pid).ToArray();
         if (targets.Length > 0)
             ConsoleReporter.WriteProgress($"Stopping {targets.Length} target process(es) ({string.Join(", ", targets.Select(x => $"PID {x.Pid}"))})...");
-        services.Host.StopProcesses(targets, options.KillIde);
+        services.Host.StopProcesses(targets, options.KillIde,
+            options.KillIde || options.Yes || !services.Interaction.CanPrompt
+                ? null
+                : remaining => ConfirmForceCloseProcesses(remaining, services.Interaction));
         var stillRunning = services.Host.GetProcesses();
         if (ProcessDiscovery.MatchIde(stillRunning, root).Count != 0 || ProcessDiscovery.MatchSetups(stillRunning, root, [installer.PackagePath]).Count != 0)
             throw new IOException("Target IDE or setup processes are still running; aborting repair.");
@@ -131,6 +134,23 @@ internal static class DirectInstallerRunner
             throw;
         }
     }
+    internal static bool ConfirmForceCloseProcesses(IReadOnlyList<ProcessMatch> remaining, IUserInteraction interaction)
+    {
+        Console.WriteLine($"{remaining.Count} target IDE/setup process(es) did not exit within the graceful timeout ({string.Join(", ", remaining.Select(x => $"PID {x.Pid}"))}). Force-closing may lose unsaved changes in Antigravity IDE.");
+        while (true)
+        {
+            var input = interaction.ReadLine("Force-close remaining target process(es)? [y/N] ")?.Trim();
+            if (input is null || input.Length == 0 || input.Equals("n", StringComparison.OrdinalIgnoreCase) || input.Equals("no", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (input.Equals("y", StringComparison.OrdinalIgnoreCase) || input.Equals("yes", StringComparison.OrdinalIgnoreCase))
+            {
+                ConsoleReporter.WriteProgress($"Force-closing {remaining.Count} remaining target process(es)...");
+                return true;
+            }
+            Console.WriteLine("Enter y to force-close target processes or n/Enter to cancel.");
+        }
+    }
+
     internal static ProcessStartInfo CreateStartInfo(string installer, string root, string log, string? settingsFile = null)
     {
         var info = new ProcessStartInfo(installer) { WorkingDirectory = Path.GetDirectoryName(installer), UseShellExecute = false, CreateNoWindow = true };

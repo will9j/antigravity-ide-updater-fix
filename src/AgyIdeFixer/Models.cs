@@ -21,7 +21,7 @@ internal interface IInstallerValidator { ValidatedInstaller Validate(string path
 internal interface IRepairHost
 {
     IReadOnlyList<ProcessMatch> GetProcesses();
-    void StopProcesses(IReadOnlyList<ProcessMatch> processes, bool force);
+    void StopProcesses(IReadOnlyList<ProcessMatch> processes, bool force, Func<IReadOnlyList<ProcessMatch>, bool>? confirmForceKill = null);
     InstallerExit RunInstaller(ProcessStartInfo startInfo, TimeSpan timeout, Action<TimeSpan>? onHeartbeat = null);
     void LaunchIde(string installDir);
 }

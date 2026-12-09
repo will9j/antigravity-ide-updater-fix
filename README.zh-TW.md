@@ -60,7 +60,7 @@ IDE 可能在執行時登記 `antigravity-ide:` 網址協定，造成安裝後�
 
 選項：`--ide-dir`、`--settings-path`、`--temp-dir`、`--installer-path`、`--backup`、`--no-backup`、`--backup-id`（僅供清理）、`--dry-run`、`--kill-ide`、`--launch`、`-y` / `--yes`、`--no-pause`、`--help`、`--version`。
 
-`--dry-run` 不建立備份、不移動檔案、不終止程序或啟動安裝器。`--yes` 不代表允許強制終止程序；`--kill-ide` 才允許強制結束已確認屬於目標的程序。操作失敗與選用的 `--launch` 啟動失敗回傳 `1`；官方安裝要求重開機回傳 `3010`，工具不會自動重開機。
+`--dry-run` 不建立備份、不移動檔案、不終止程序或啟動安裝器。**v1.2.3** 起，所有目標 IDE 與安裝程序共用單一 5 秒溫和關閉寬限期（由根程序起依序送出 `CloseMainWindow`），避免多程序逐一等待累加延遲。寬限期結束後若仍有目標程序存活，未指定 `--kill-ide` 的互動模式會提示未儲存變更風險並詢問 `Force-close remaining target process(es)? [y/N]`（直接 Enter 或預設安全取消，不建立備份也不啟動安裝器）。`--yes` 不代表允許強制終止程序；無人值守操作仍須明確指定 `--kill-ide`，才允許在寬限期後強制結束已確認屬於目標的程序。操作失敗與選用的 `--launch` 啟動失敗回傳 `1`；官方安裝要求重開機回傳 `3010`，工具不會自動重開機。
 
 ## 設定備份與還原
 

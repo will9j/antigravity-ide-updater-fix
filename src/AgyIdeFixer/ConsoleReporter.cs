@@ -7,7 +7,7 @@ namespace AgyIdeFixer;
 public static class ConsoleReporter
 {
     public const string AppName = "antigravity-ide-updater-fix";
-    public static string AppVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.2";
+    public static string AppVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.3";
 
     public static void WriteProgress(string message) => Console.WriteLine($"[{DateTimeOffset.Now:O}] {message}");
 
@@ -77,9 +77,9 @@ public static class ConsoleReporter
           --backup                 Create a full verified backup before installation
           --no-backup              Skip full data copying; retain settings/registry snapshots and operation records
           --dry-run                Preview actions without creating backups or modifying files/processes
-          --kill-ide               Allow terminating verified target IDE/setup processes
+          --kill-ide               Allow terminating verified target IDE/setup processes without prompting
           --launch                 Launch Antigravity IDE after verified repair/update
-          -y, --yes                Confirm action; does not choose installation, backup policy, or delete backups
+          -y, --yes                Confirm action; does not choose installation, backup policy, force-kill, or delete backups
           --no-pause               Do not wait for Enter before exiting
           --help / --version       Show help or version
         Multiple installations require an interactive choice or --ide-dir; running/default locations have no priority.
