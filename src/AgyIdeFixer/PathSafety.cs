@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgyIdeFixer;
 
@@ -27,6 +29,26 @@ internal static class PathSafety
             current = Path.GetDirectoryName(current);
         }
     }
+
+    // Resolve drive-letter aliases (including SUBST) before treating two installs as separate.
+    internal static string PhysicalDirectory(string path)
+    {
+        NoReparseAncestors(path);
+        if (!Directory.Exists(path)) throw new DirectoryNotFoundException(path);
+        using var handle = CreateFile(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (handle.IsInvalid) throw new IOException($"Cannot resolve the installation directory: {path}");
+        var buffer = new StringBuilder(32768);
+        var length = GetFinalPathNameByHandle(handle, buffer, (uint)buffer.Capacity, 1);
+        if (length == 0 || length >= buffer.Capacity) throw new IOException($"Cannot resolve the installation volume: {path}");
+        return buffer.ToString().TrimEnd('\\');
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(string path, uint access, uint sharing, IntPtr security,
+        uint creation, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint capacity, uint flags);
 }
 
 internal sealed class InstallationLock : IDisposable

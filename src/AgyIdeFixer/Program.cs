@@ -31,7 +31,7 @@ public static class Program
             var report = IdeEnvironmentScanner.Scan(options, services);
             ConsoleReporter.PrintDiagnosis(report);
             if (report.InstallDir is null) return 1;
-            if (options.Command == CliCommand.Status) return report.Error is not null ? 1 : report.Healthy && report.SettingsState == SettingsProtectionState.ProtectedFalse && !report.LegacyUpdater && report.StagedUpdate.State == StagingState.None ? 0 : 2;
+            if (options.Command == CliCommand.Status) return ReportStatus(report, services);
             if (report.Error is not null) throw new InvalidOperationException(report.Error);
             if (options.Command == CliCommand.Auto)
             {
@@ -47,7 +47,7 @@ public static class Program
             if (options.DryRun)
             {
                 if (options.Command is CliCommand.Repair or CliCommand.Update)
-                    return DirectInstallerRunner.Repair(report, options, services);
+                    return DirectInstallerRunner.Repair(report, options, services, out _);
                 var preview = options.Command == CliCommand.Restore ? SettingsPatcher.RestoreBackup(report.SettingsPath, true) : SettingsPatcher.EnsureBackgroundUpdatesDisabled(report.SettingsPath, true);
                 ConsoleReporter.WriteStepResult(preview);
                 return preview.Success ? 0 : 1;
@@ -60,10 +60,13 @@ public static class Program
             using var installationLock = InstallationLock.Acquire(report.InstallDir);
             if (options.Command is CliCommand.Repair or CliCommand.Update)
             {
-                var performedInstall = DirectInstallerRunner.NeedsInstall(report, options);
-                var result = DirectInstallerRunner.Repair(report, options, services);
+                var result = DirectInstallerRunner.Repair(report, options, services, out var completed);
                 // Repair has released its installer file handle before cleanup can be offered.
-                if (result == 0 && performedInstall && options.FullBackup is true) BackupManager.OfferAfterRepair(report.InstallDir, options, services);
+                if (result == 0 && completed is not null)
+                {
+                    var cleanupOk = DuplicateCleanup.Offer(report.InstallDir, completed, options, services);
+                    if (cleanupOk && options.FullBackup is true) BackupManager.OfferAfterRepair(report.InstallDir, options, services);
+                }
                 return result;
             }
             PathSafety.NoReparseAncestors(report.SettingsPath);
@@ -83,6 +86,16 @@ public static class Program
         }
         catch (Exception ex)
         { Console.Error.WriteLine($"[FAIL] {ex.Message}"); return 1; }
+    }
+    private static int ReportStatus(DiagnosisReport report, RepairServices services)
+    {
+        if (report.Error is not null) return 1;
+        var registryIssues = InstallationPlacement.RegistryIssues(
+            services.InstallationEnvironment.ReadRegistry(), report.InstallDir!, report.Metadata?.IdeVersion);
+        if (registryIssues.Count == 0) Console.WriteLine("Windows registration matches the selected installation.");
+        foreach (var issue in registryIssues) Console.WriteLine($"Registration check: {issue}");
+        return registryIssues.Count == 0 && report.Healthy && report.SettingsState == SettingsProtectionState.ProtectedFalse &&
+            !report.LegacyUpdater && report.StagedUpdate.State == StagingState.None ? 0 : 2;
     }
     internal static CliCommand RecommendAction(DiagnosisReport report, CliOptions options)
     {

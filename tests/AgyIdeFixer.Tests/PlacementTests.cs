@@ -18,6 +18,15 @@ public static partial class Program
         public int Reads;
         public int ProtocolRepairCalls;
         public Action? OnProtocolRepair;
+        public UserPathSnapshot UserPath = new(null, default);
+        public string? MachinePath;
+        public UserPathSnapshot ReadUserPath() => UserPath;
+        public string? ReadMachinePath() => MachinePath;
+        public void WriteUserPath(UserPathSnapshot expected, UserPathSnapshot replacement)
+        {
+            if (UserPath != expected) throw new IOException("Fixture PATH changed.");
+            UserPath = replacement;
+        }
         public void ReconcileRuntimeProtocol(string root, PlacementSnapshot before, Action<string> log)
         { ProtocolRepairCalls++; OnProtocolRepair?.Invoke(); }
         public InstallationInventory Read(string? programGroup = null, bool desktopTask = false)
@@ -214,7 +223,7 @@ public static partial class Program
         }
         File.WriteAllText(Path.Combine(testRoot, "placement-acceptance.json"), JsonSerializer.Serialize(new
         {
-            ToolVersion = "1.2.3", EvidenceType = "isolated-fixtures-and-real-process-argument-roundtrip",
+            ToolVersion = ConsoleReporter.AppVersion, EvidenceType = "isolated-fixtures-and-real-process-argument-roundtrip",
             ExpectedCase = new { SelectedItem = 2, SelectedBefore = "2.7.0", SelectedAfter = "2.8.0", UnselectedDefault = "2.8.0 unchanged" },
             AlternateDriveLetter = "temporary DOS device alias to isolated test artifacts; not a physical cross-volume official install",
             OfficialInstallerCrossMachineAcceptance = "NOT RUN: no isolated Windows VM/Sandbox is configured; requires real official installer before/after evidence",

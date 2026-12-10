@@ -7,7 +7,7 @@ namespace AgyIdeFixer;
 public static class ConsoleReporter
 {
     public const string AppName = "antigravity-ide-updater-fix";
-    public static string AppVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.3";
+    public static string AppVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.4";
 
     public static void WriteProgress(string message) => Console.WriteLine($"[{DateTimeOffset.Now:O}] {message}");
 
@@ -61,7 +61,7 @@ public static class ConsoleReporter
         {AppName} v{AppVersion} — Windows x64 Official Installer Recovery
         Usage: {AppName} [status|prepare|repair|update|restore|backups|cleanup-backups] [options]
           (none)   Recommend repair, update to a newer trusted installer, or settings-only preparation
-          status   Read-only diagnosis; exit 0 healthy, 2 action needed, 1 error
+          status   Read-only file and Windows registration diagnosis; exit 0 healthy, 2 action needed, 1 error
           prepare  Disable Windows background staged updates only; keeps official updater and notifications
           repair   Verify signature, choose optional full backup, preserve _, install, verify, and configure
           update   Same as repair; refuses downgrades and skips reinstall if already healthy on same version
@@ -79,11 +79,13 @@ public static class ConsoleReporter
           --dry-run                Preview actions without creating backups or modifying files/processes
           --kill-ide               Allow terminating verified target IDE/setup processes without prompting
           --launch                 Launch Antigravity IDE after verified repair/update
-          -y, --yes                Confirm action; does not choose installation, backup policy, force-kill, or delete backups
+          -y, --yes                Confirm action; does not choose installation, backup policy, force-kill, or offer duplicate removal
           --no-pause               Do not wait for Enter before exiting
           --help / --version       Show help or version
         Multiple installations require an interactive choice or --ide-dir; running/default locations have no priority.
         Installation is pinned to the selected path; /SAVEINF, other installation locations, and registration are checked before success.
+        After a verified interactive installation, an eligible duplicate can be removed by typing DELETE followed by its full path.
+        No duplicate cleanup prompt with --yes, --dry-run, --launch, redirected input, or a skipped reinstall.
         Full backup prompt defaults to No. Unattended installation requires --backup or --no-backup explicitly.
         Backups are kept in <install-dir>.agy-recovery. Successful backups can be permanently deleted after confirmation.
         cleanup-backups --yes requires --ide-dir and --backup-id. Failed/incomplete/in-use backups are protected.

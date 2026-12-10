@@ -128,20 +128,26 @@ internal sealed class WindowsInstallationDiscovery(Func<IEnumerable<Installation
     }
 
     [SupportedOSPlatform("windows")]
-    internal static IEnumerable<InstallationEvidence> ShortcutEvidence(IEnumerable<string>? searchFolders = null)
+    internal static IEnumerable<InstallationEvidence> ShortcutEvidence(IEnumerable<string>? searchFolders = null, bool strict = false)
     {
         var result = new List<InstallationEvidence>();
         var shellType = Type.GetTypeFromProgID("WScript.Shell");
-        if (shellType is null) return result;
-        var shellObject = Activator.CreateInstance(shellType);
-        if (shellObject is null) return result;
+        var shellObject = shellType is null ? null : Activator.CreateInstance(shellType);
+        if (shellObject is null)
+        {
+            if (strict) throw new IOException("Unable to inspect Windows shortcuts.");
+            return result;
+        }
         try
         {
             dynamic shell = shellObject;
-            var folders = (searchFolders ?? new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.CommonDesktopDirectory,
+            var folders = searchFolders ?? new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.CommonDesktopDirectory,
                 Environment.SpecialFolder.StartMenu, Environment.SpecialFolder.CommonStartMenu }
-                .Select(Environment.GetFolderPath)).Where(p => !string.IsNullOrEmpty(p)).Distinct(StringComparer.OrdinalIgnoreCase);
-            foreach (var folder in folders)
+                .Select(Environment.GetFolderPath);
+            if (strict && searchFolders is null)
+                folders = folders.Append(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
+            foreach (var folder in folders.Where(p => !string.IsNullOrEmpty(p)).Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 var stack = new Stack<string>(); stack.Push(folder);
                 while (stack.TryPop(out var current))
@@ -151,7 +157,11 @@ internal sealed class WindowsInstallationDiscovery(Func<IEnumerable<Installation
                         PathSafety.NoReparseAncestors(current);
                         foreach (var entry in new DirectoryInfo(current).EnumerateFileSystemInfos())
                         {
-                            if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                            if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                            {
+                                if (strict) throw new IOException($"Shortcut location contains a reparse point: {entry.FullName}");
+                                continue;
+                            }
                             if (entry is DirectoryInfo) { stack.Push(entry.FullName); continue; }
                             if (!entry.Extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase)) continue;
                             object? linkObject = null;
@@ -159,14 +169,17 @@ internal sealed class WindowsInstallationDiscovery(Func<IEnumerable<Installation
                             {
                                 linkObject = shell.CreateShortcut(entry.FullName);
                                 string? target = ((dynamic)linkObject).TargetPath;
-                                if (target is not null && string.Equals(Path.GetFileName(target), IdeEnvironmentScanner.MainExeName, StringComparison.OrdinalIgnoreCase))
+                                if (strict && !string.IsNullOrWhiteSpace(target))
+                                    result.Add(new(target, entry.FullName));
+                                else if (target is not null && string.Equals(Path.GetFileName(target), IdeEnvironmentScanner.MainExeName, StringComparison.OrdinalIgnoreCase))
                                     result.Add(new(Path.GetDirectoryName(target)!, "Desktop/Start menu shortcut"));
                             }
-                            catch (Exception ex) when (IsDiscoveryError(ex)) { }
+                            catch (Exception ex) when (!strict && IsDiscoveryError(ex)) { }
                             finally { if (linkObject is not null && Marshal.IsComObject(linkObject)) Marshal.FinalReleaseComObject(linkObject); }
                         }
                     }
-                    catch (Exception ex) when (IsDiscoveryError(ex)) { }
+                    catch (DirectoryNotFoundException) when (strict && current == folder) { }
+                    catch (Exception ex) when (!strict && IsDiscoveryError(ex)) { }
                 }
             }
         }

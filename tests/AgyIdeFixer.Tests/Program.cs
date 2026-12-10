@@ -19,9 +19,10 @@ public static partial class Program
         Directory.CreateDirectory(testRoot);
         Test("Published EXE version and help", () =>
         {
-            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.2.3"), version.Output);
+            var version = Cli("--version"); Assert(version.Exit == 0 && version.Output.Contains("antigravity-ide-updater-fix 1.2.4"), version.Output);
             var help = Cli("--help");
-            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.2.3") && help.Output.Contains("--installer-path"), "Help must document app name, version, and installer source");
+            Assert(help.Exit == 0 && help.Output.Contains("antigravity-ide-updater-fix v1.2.4") && help.Output.Contains("--installer-path") &&
+                help.Output.Contains("verified interactive installation"), "Help must document version, installer source, and duplicate cleanup");
             Assert(!help.Output.Any(c => c >= 0x4E00 && c <= 0x9FFF), "CLI help must be in English");
         });
         Test("Published EXE starts without shared runtime lookup", () =>
@@ -33,7 +34,7 @@ public static partial class Program
             using var process = Process.Start(info)!;
             var output = process.StandardOutput.ReadToEndAsync(); var errors = process.StandardError.ReadToEndAsync();
             Assert(process.WaitForExit(30000), "Self-contained startup timeout"); Task.WaitAll(output, errors);
-            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.2.3"), errors.Result);
+            Assert(process.ExitCode == 0 && output.Result.Contains("antigravity-ide-updater-fix 1.2.4"), errors.Result);
         });
         Test("Reject legacy updater and gc switches", () =>
         {
@@ -212,9 +213,7 @@ public static partial class Program
         });
         Test("Healthy status and same-version update still apply requested setup", () =>
         {
-            var f = Fixture.Create(testRoot); f.AddInstaller(); CreateIdeTree(f.Ide);
-            // Preserve original stage outside installation, as the tool itself does.
-            Directory.Move(Path.Combine(f.Ide, "_"), Path.Combine(f.Root, "retained-stage"));
+            var f = Fixture.Create(testRoot); f.AddInstaller(); MakeHealthy(f, "2.8.0");
             var host = f.Host();
             Assert(Execute(f, "update", host, "--launch") == 0 && host.RunCalls == 0 && host.LaunchCalls == 1, "Same-version update omitted setup or launch");
             Assert(AgyIdeFixer.Program.Run(f.Args("status"), f.Services()) == 0, "Healthy status not zero");
@@ -494,6 +493,7 @@ public static partial class Program
         });
         RunDiscoveryAndCleanupTests();
         RunPlacementTests();
+        RunRegistrationAndDuplicateTests();
         RunOptionalBackupTests();
         RunRuntimeProtocolTests();
         Console.WriteLine($"\nSummary: {passed} passed, {failed} failed\nArtifacts: {testRoot}");

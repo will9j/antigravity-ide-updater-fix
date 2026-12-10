@@ -3,6 +3,8 @@ using System.Text.Json;
 
 namespace AgyIdeFixer;
 
+internal sealed record VerifiedRepair(RecoveryBackup Backup, PlacementSnapshot Before, ValidatedInstaller Installer);
+
 internal static class DirectInstallerRunner
 {
     internal static bool NeedsInstall(DiagnosisReport report, CliOptions options) => !(options.Command == CliCommand.Update &&
@@ -10,8 +12,9 @@ internal static class DirectInstallerRunner
         report.Installers.Count > 0 && Version.TryParse(report.Metadata?.IdeVersion, out var current) &&
         InstallerValidator.Normalize(current) == report.Installers[0].Version);
 
-    internal static int Repair(DiagnosisReport report, CliOptions options, RepairServices services)
+    internal static int Repair(DiagnosisReport report, CliOptions options, RepairServices services, out VerifiedRepair? completed)
     {
+        completed = null;
         var root = WindowsInstallationDiscovery.NormalizeRoot(report.InstallDir!);
         if (report.Installers.Count == 0) throw new InvalidOperationException("No trusted official Antigravity IDE installer found; preserving _ and existing installation. Download the official installer from https://antigravity.google/download and pass it via --installer-path.");
         var installer = report.Installers[0];
@@ -125,6 +128,7 @@ internal static class DirectInstallerRunner
             }, new JsonSerializerOptions { WriteIndented = true }));
             backup.Log("Official installation, core verification, and requested configuration/launch steps completed. Recovery data is retained.");
             if (!fullBackup) Console.WriteLine($"Full backup was skipped. Operation records retained at {backup.Root}; manage successful records with cleanup-backups --ide-dir \"{root}\".");
+            completed = new(backup, before, verifiedCopy);
             return 0;
         }
         catch (Exception ex)

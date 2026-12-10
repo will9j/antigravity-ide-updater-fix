@@ -12,6 +12,11 @@ internal sealed record InstallationInventory(string DefaultRoot, IReadOnlyList<s
 internal interface IInstallationEnvironment
 {
     InstallationInventory Read(string? programGroup = null, bool desktopTask = false);
+    InstallationInventory ReadRegistry() => Read();
+    InstallationInventory ReadCleanupEntries() => Read();
+    UserPathSnapshot ReadUserPath() => throw new NotSupportedException("User PATH editing is unavailable.");
+    void WriteUserPath(UserPathSnapshot expected, UserPathSnapshot replacement) => throw new NotSupportedException("User PATH editing is unavailable.");
+    string? ReadMachinePath() => null;
     void ReconcileRuntimeProtocol(string root, PlacementSnapshot before, Action<string> log) { }
 }
 
@@ -31,15 +36,32 @@ internal sealed class WindowsInstallationEnvironment : IInstallationEnvironment
         return ReadWindows(programGroup, desktopTask);
     }
 
-    [SupportedOSPlatform("windows")]
-    private static InstallationInventory ReadWindows(string? programGroup, bool desktopTask)
+    public InstallationInventory ReadRegistry() => OperatingSystem.IsWindows()
+        ? ReadWindows(null, false, registryOnly: true) : throw new PlatformNotSupportedException();
+
+    public InstallationInventory ReadCleanupEntries()
     {
-        var roots = new WindowsInstallationDiscovery().Discover().Select(c => c.InstallDir).ToList();
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        var inventory = ReadWindows(null, false, registryOnly: true, allReferences: true);
+        var shortcuts = WindowsInstallationDiscovery.ShortcutEvidence(strict: true)
+            .Select(entry => new InstallLaunchEntry(entry.Source, entry.Path, true));
+        return inventory with { LaunchEntries = inventory.LaunchEntries.Concat(shortcuts).ToArray() };
+    }
+
+    public UserPathSnapshot ReadUserPath() => WindowsUserPath.Read();
+    public void WriteUserPath(UserPathSnapshot expected, UserPathSnapshot replacement) => WindowsUserPath.Write(expected, replacement);
+    public string? ReadMachinePath() => Environment.GetEnvironmentVariable("Path", EnvironmentVariableTarget.Machine);
+
+    [SupportedOSPlatform("windows")]
+    private static InstallationInventory ReadWindows(string? programGroup, bool desktopTask, bool registryOnly = false, bool allReferences = false)
+    {
+        var roots = registryOnly ? new List<string>() : new WindowsInstallationDiscovery().Discover().Select(c => c.InstallDir).ToList();
         var registrations = new List<InstallRegistration>();
         var launches = new List<InstallLaunchEntry>();
         foreach (var hive in new[] { RegistryHive.CurrentUser, RegistryHive.LocalMachine })
         foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
         {
+            if (registryOnly && !allReferences && hive != RegistryHive.CurrentUser) continue;
             using var key = RegistryKey.OpenBaseKey(hive, view);
             foreach (var id in IdeEnvironmentScanner.UninstallIds)
             {
@@ -50,17 +72,24 @@ internal sealed class WindowsInstallationEnvironment : IInstallationEnvironment
                 var uninstaller = string.IsNullOrWhiteSpace(command) ? null : ProcessDiscovery.SplitArguments(command).FirstOrDefault();
                 if (string.IsNullOrWhiteSpace(location)) location = string.IsNullOrWhiteSpace(uninstaller) ? null : Path.GetDirectoryName(uninstaller);
                 if (!string.IsNullOrWhiteSpace(location)) roots.Add(location.Trim('"'));
-                if (hive == RegistryHive.CurrentUser && !string.IsNullOrWhiteSpace(location) && !string.IsNullOrWhiteSpace(uninstaller))
-                    registrations.Add(new($"{view}/{id}", location.Trim('"'), uninstaller, entry.GetValue("DisplayVersion") as string));
+                var label = hive == RegistryHive.CurrentUser ? $"{view}/{id}" : $"{hive}/{view}/{id}";
+                if (hive == RegistryHive.CurrentUser || allReferences)
+                    registrations.Add(new(label, location?.Trim('"') ?? "", uninstaller ?? "", entry.GetValue("DisplayVersion") as string));
+                if (allReferences)
+                {
+                    AddIconReference(launches, label, entry.GetValue("DisplayIcon"));
+                    if (entry.GetValue("Inno Setup: App Path") is string path)
+                        launches.Add(new($"{label} App Path", path, true));
+                }
             }
             using var app = key.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\App Paths\" + IdeEnvironmentScanner.MainExeName);
             if (app?.GetValue("") is string target && !string.IsNullOrWhiteSpace(target))
             {
                 var exe = target.Trim('"');
                 roots.Add(Path.GetDirectoryName(exe) ?? throw new IOException("Invalid IDE App Paths registration."));
-                if (hive == RegistryHive.CurrentUser) launches.Add(new($"App Paths ({view})", exe, true));
+                if (hive == RegistryHive.CurrentUser || allReferences) launches.Add(new($"App Paths ({hive}, {view})", exe, true));
             }
-            if (hive == RegistryHive.CurrentUser)
+            if (hive == RegistryHive.CurrentUser || allReferences)
             {
                 using var classes = key.OpenSubKey(@"Software\Classes");
                 if (classes is not null)
@@ -69,16 +98,23 @@ internal sealed class WindowsInstallationEnvironment : IInstallationEnvironment
                         n.Equals("antigravity-ide", StringComparison.OrdinalIgnoreCase)).Append(@"Applications\Antigravity IDE.exe");
                     foreach (var name in names)
                     {
+                        if (allReferences)
+                        {
+                            using var icon = classes.OpenSubKey(name + @"\DefaultIcon");
+                            AddIconReference(launches, $"{hive}/{view}/{name}", icon?.GetValue(""));
+                        }
                         using var open = classes.OpenSubKey(name + @"\shell\open\command");
                         if (open?.GetValue("") is not string command || string.IsNullOrWhiteSpace(command)) continue;
                         var executable = ProcessDiscovery.SplitArguments(command).FirstOrDefault() ?? throw new IOException("Invalid IDE open command.");
-                        launches.Add(new($"Open command ({view}, {name})", executable, true));
+                        launches.Add(new($"Open command ({hive}, {view}, {name})", executable, true));
                         if (Path.GetFileName(executable).Equals(IdeEnvironmentScanner.MainExeName, StringComparison.OrdinalIgnoreCase))
                             roots.Add(Path.GetDirectoryName(executable) ?? throw new IOException("Invalid IDE open command path."));
                     }
                 }
             }
         }
+        var defaultRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Antigravity IDE");
+        if (registryOnly) return new(defaultRoot, roots, registrations, launches);
         var desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Antigravity IDE.lnk");
         var shortcuts = new List<(string Path, bool Required)> { (desktop, desktopTask) };
         if (!string.IsNullOrWhiteSpace(programGroup))
@@ -102,8 +138,16 @@ internal sealed class WindowsInstallationEnvironment : IInstallationEnvironment
             }
         }
         finally { if (shell is not null) Marshal.FinalReleaseComObject(shell); }
-        return new(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Antigravity IDE"),
+        return new(defaultRoot,
             roots.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), registrations, launches);
+    }
+
+    private static void AddIconReference(List<InstallLaunchEntry> launches, string source, object? value)
+    {
+        if (value is not string path || string.IsNullOrWhiteSpace(path)) return;
+        var separator = path.LastIndexOf(',');
+        if (separator >= 0 && int.TryParse(path.AsSpan(separator + 1), out _)) path = path[..separator];
+        launches.Add(new($"{source} icon", path.Trim().Trim('"'), true));
     }
 }
 
@@ -146,6 +190,30 @@ internal sealed record PlacementVerification(string SelectedRoot, string Effecti
 internal sealed class InstallationPlacement(string selectedRoot, IInstallationEnvironment environment)
 {
     internal string Root { get; } = WindowsInstallationDiscovery.NormalizeRoot(selectedRoot);
+
+    internal static bool MatchesRegistration(InstallRegistration registration, string root, Version version) =>
+        Path.IsPathFullyQualified(registration.Location) && PathSafety.Same(registration.Location, root) &&
+        Path.IsPathFullyQualified(registration.Uninstaller) && PathSafety.Within(registration.Uninstaller, root) &&
+        File.Exists(registration.Uninstaller) &&
+        IsUninstallerName(Path.GetFileName(registration.Uninstaller)) &&
+        Version.TryParse(registration.Version, out var registered) && InstallerValidator.Normalize(registered) == version;
+
+    internal static bool IsUninstallerName(string name) => System.Text.RegularExpressions.Regex.IsMatch(
+        name, @"\Aunins[0-9]{3}\.exe\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    internal static IReadOnlyList<string> RegistryIssues(InstallationInventory inventory, string root, string? version)
+    {
+        var issues = new List<string>();
+        if (inventory.Registrations.Count == 0) issues.Add($"No current-user IDE uninstall registration for {root}.");
+        foreach (var registration in inventory.Registrations)
+            if (!Version.TryParse(version, out var parsed) || !MatchesRegistration(registration, root, InstallerValidator.Normalize(parsed)))
+                issues.Add($"Uninstall registration {registration.Id}: location '{registration.Location}', version '{registration.Version ?? "unknown"}', uninstaller '{registration.Uninstaller}'; expected {root} (IDE {version ?? "unknown"}).");
+        var executable = Path.Combine(root, IdeEnvironmentScanner.MainExeName);
+        foreach (var launch in inventory.LaunchEntries)
+            if (!Path.IsPathFullyQualified(launch.Target) || !PathSafety.Same(launch.Target, executable))
+                issues.Add($"{launch.Source} targets '{launch.Target}'; expected '{executable}'.");
+        return issues;
+    }
 
     internal void RequireWritableTarget()
     {
@@ -196,10 +264,7 @@ internal sealed class InstallationPlacement(string selectedRoot, IInstallationEn
                 (previous.Exists && !current.Exists))
                 throw new IOException($"An unselected installation changed at {current.Directory}; backup and evidence are retained.");
         }
-        if (!after.Registrations.Any(r => PathSafety.Same(r.Location, Root) && Path.IsPathFullyQualified(r.Uninstaller) &&
-            PathSafety.Within(r.Uninstaller, Root) && File.Exists(r.Uninstaller) &&
-            System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(r.Uninstaller), @"\Aunins[0-9]{3}\.exe\z", System.Text.RegularExpressions.RegexOptions.IgnoreCase) &&
-            Version.TryParse(r.Version, out var registered) && InstallerValidator.Normalize(registered) == version))
+        if (!after.Registrations.Any(r => MatchesRegistration(r, Root, version)))
             throw new IOException("Current-user uninstall registration does not confirm the selected directory and version.");
         if (validateInstalledFilesAndProtocol is not null)
         {
@@ -223,7 +288,7 @@ internal sealed class InstallationPlacement(string selectedRoot, IInstallationEn
     private static IEnumerable<string> NormalizeRoots(InstallationInventory inventory) => inventory.Roots.Append(inventory.DefaultRoot)
         .Select(WindowsInstallationDiscovery.NormalizeRoot).Distinct(StringComparer.OrdinalIgnoreCase);
 
-    private static PlacementRoot ReadRoot(string root)
+    internal static PlacementRoot ReadRoot(string root)
     {
         PathSafety.NoReparseAncestors(root);
         var attributes = ReadAttributes(root);

@@ -50,7 +50,7 @@ After a successful installation, the tool verifies the x64 main executable, prod
 | Command | Behavior |
 | --- | --- |
 | *(no command)* | Diagnose and recommend `repair`, an available newer `update`, or settings-only `prepare` |
-| `status` | Read-only diagnosis; exit `0` = healthy & protected, `2` = repair or setup needed, `1` = diagnosis error |
+| `status` | Read-only diagnosis of files, settings, and Windows registration. Exit `0` = healthy and protected, `2` = action needed, `1` = diagnosis error |
 | `prepare` | Patch background-update setting only, preserving JSONC comments and other preferences |
 | `repair` | Verify signature, choose optional full backup, preserve `_`, run official installer, verify, and configure |
 | `update` | Same as `repair`; skips reinstall if already healthy on the same version |
@@ -61,6 +61,14 @@ After a successful installation, the tool verifies the x64 main executable, prod
 Options: `--ide-dir`, `--settings-path`, `--temp-dir`, `--installer-path`, `--backup`, `--no-backup`, `--backup-id` (cleanup only), `--dry-run`, `--kill-ide`, `--launch`, `-y` / `--yes`, `--no-pause`, `--help`, `--version`.
 
 `--dry-run` creates no backups, moves no files, terminates no processes, and runs no installer. In **v1.2.3**, target IDE and setup processes share a single 5-second graceful shutdown window (`CloseMainWindow`, oldest-first) instead of waiting per process. If any target process remains after that window, interactive runs without `--kill-ide` warn about potential unsaved changes and ask `Force-close remaining target process(es)? [y/N]` (Enter/default cancels safely before creating backups or starting setup). `--yes` does not grant permission to force-kill processes; unattended runs must pass `--kill-ide` explicitly to allow terminating verified target IDE/setup processes after the grace period. Failures (including optional `--launch` failures) return exit code `1`; if the official installer requests a reboot, the tool returns exit code `3010` and does not auto-reboot.
+
+### Windows registration and duplicate installations
+
+In **v1.2.4**, `status --ide-dir <path>` checks the selected copy against both current-user registry views. It reports the expected path and the conflicting uninstall, App Paths, file association, or `antigravity-ide:` entry. Missing or mismatched uninstall registration returns `2` even when the core files pass verification.
+
+After a verified interactive install, the tool can offer to remove one unchanged copy of the same IDE build. Select its numbered entry to inspect it, then type `DELETE <full path>` to confirm permanent removal. Enter keeps the copy. The tool checks file contents, rejects extra files or portable data, and checks known Windows references and running processes. It removes only the selected copy's exact user PATH `bin` entry and retains the other entries in order. `--yes`, `--dry-run`, `--launch`, redirected input, and skipped reinstalls do not offer this cleanup.
+
+The selected duplicate is first moved to a sibling directory on the same drive. The tool rechecks the retained IDE, discovery, and PATH before deleting the isolated files. A failed pre-deletion check rolls back the move and PATH change. If deletion stops partway, the remaining files stay in the sibling directory. `duplicate-cleanup.json` in the local recovery folder records the outcome separately from the verified repair.
 
 ## Settings Backup and Manual Recovery
 
